@@ -1,0 +1,87 @@
+[package]
+name = "ropad"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.34", features = ["bundled"] }
+flate2 = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+thiserror = "2"
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSAutoreleasePool",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSUndoManager",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSButtonCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageCell",
+    "NSImageRep",
+    "NSImageView",
+    "NSLayoutManager",
+    "NSMenu",
+    "NSMenuItem",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSScrollView",
+    "NSSearchField",
+    "NSText",
+    "NSTextContainer",
+    "NSTextField",
+    "NSTextStorage",
+    "NSTextView",
+    "NSView",
+    "NSWindow",
+] }
+block2 = "0.6"
+
+[[test]]
+name = "macos_ui"
+path = "tests/macos_ui.rs"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
