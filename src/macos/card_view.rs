@@ -456,10 +456,10 @@ define_class!(
             if let Some(tv) = tv_opt {
                 let text = tv.string().to_string();
                 let height = measure_text_view_height(&tv);
-                let sel_range = tv.selectedRange();
-                tv.scrollRangeToVisible(sel_range);
                 let cb = Rc::clone(&iv.callbacks.on_text_changed);
                 cb(card_id, text, height);
+                let sel_range = tv.selectedRange();
+                tv.scrollRangeToVisible(sel_range);
             }
         }
     }
@@ -643,6 +643,12 @@ impl SharedCardEditor {
 
     pub fn current_text(&self) -> String {
         self.text_view.string().to_string()
+    }
+
+    pub fn clear_undo_history(&self) {
+        if let Some(um) = self.text_view.undoManager() {
+            um.removeAllActions();
+        }
     }
 
     pub fn cancel_draft_timer(&self) {
@@ -1092,6 +1098,9 @@ impl CardCellView {
                     if !attached_here {
                         tv.removeFromSuperview();
                         self.addSubview(tv);
+                        if let Some(um) = tv.undoManager() {
+                            um.removeAllActions();
+                        }
                     }
                     tv.setFrame(NSRect::new(
                         NSPoint::new(inner_x, body_y),

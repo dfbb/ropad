@@ -522,6 +522,24 @@ impl RopadDb {
             )?;
             let rows = stmt.query_map(params![fts_query], |row| row.get(0))?;
             rows.collect()
+        } else if q.is_ascii() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id
+                 FROM cards
+                 WHERE is_deleted = 0 AND INSTR(LOWER(current_content), LOWER(?1)) > 0
+                 ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![q], |row| row.get(0))?;
+            rows.collect()
+        } else if q.chars().all(|c| c.to_lowercase().eq(c.to_uppercase())) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id
+                 FROM cards
+                 WHERE is_deleted = 0 AND INSTR(current_content, ?1) > 0
+                 ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![q], |row| row.get(0))?;
+            rows.collect()
         } else {
             let needle = q.to_lowercase();
             let mut stmt = self.conn.prepare(

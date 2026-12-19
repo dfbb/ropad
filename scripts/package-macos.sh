@@ -67,6 +67,10 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_IDENTITY="${ROPAD_CODESIGN_IDENTITY:-${DORAT_CODESIGN_IDENTITY:--}}"
+SIGN_MODE="custom-identity"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  SIGN_MODE="ad-hoc"
+fi
 codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 
 ZIP_PATH="${DIST_DIR}/Ropad-macos-${ARCH}.zip"
@@ -74,4 +78,4 @@ rm -f "${ZIP_PATH}"
 ditto -c -k --norsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
 ZIP_SIZE_BYTES="$(stat -f%z "${ZIP_PATH}")"
 ZIP_SIZE_MB="$(awk "BEGIN {printf \"%.2f\", ${ZIP_SIZE_BYTES} / 1048576}")"
-echo "Packaged ${APP_BUNDLE} and ${ZIP_PATH} (${ZIP_SIZE_MB} MB, signed with: ${SIGN_IDENTITY})."
+echo "Packaged ${APP_BUNDLE} and ${ZIP_PATH} (${ZIP_SIZE_MB} MB, signing: ${SIGN_MODE})."

@@ -71,9 +71,21 @@ fn main() {
         feed.apply_search_query(String::new());
         assert_eq!(feed.visible_card_count(), 200);
 
+        // Verify scroll_to_bottom converges cleanly even after pasting tall multi-heading CJK cards
+        feed.insert_pasted_text(&("# 超长中文标题与动态折行测试\n".to_string() + &"这是一段在窄窗口中会折成多行的中文长段落内容。".repeat(25)));
+        let vis_rect = feed.scroll_view().contentView().documentVisibleRect();
+        let doc_h = feed.document_view().frame().size.height;
+        let expected_bottom_y = (doc_h - vis_rect.size.height).max(0.0);
+        assert!(
+            (vis_rect.origin.y - expected_bottom_y).abs() <= 1.0,
+            "scroll_to_bottom must converge to true measured bottom: got y={}, expected={}",
+            vis_rect.origin.y,
+            expected_bottom_y
+        );
+
         // Soft-delete decrements visible cards cleanly
         feed.soft_delete_card_without_prompt(card5_id);
-        assert_eq!(feed.visible_card_count(), 199);
+        assert_eq!(feed.visible_card_count(), 200);
 
         feed.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

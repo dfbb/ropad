@@ -292,6 +292,16 @@ define_class!(
     }
 
     impl RopadWindowDelegate {
+        #[unsafe(method(paste:))]
+        fn paste_fallback(&self, _sender: Option<&AnyObject>) {
+            self.ivars().feed.paste_new_card_from_clipboard();
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation_fallback(&self, _sender: Option<&AnyObject>) {
+            self.ivars().feed.collapse_active_card(true);
+        }
+
         #[unsafe(method(ropadSaveVersion:))]
         fn ropad_save_version(&self, _sender: Option<&AnyObject>) {
             self.ivars().feed.save_active_edit_version();

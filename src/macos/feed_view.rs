@@ -9,8 +9,8 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAutoresizingMaskOptions, NSBorderType,
-    NSFont, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSTextAlignment, NSTextField,
-    NSView, NSViewBoundsDidChangeNotification,
+    NSEvent, NSFont, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSTextAlignment,
+    NSTextField, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
@@ -89,6 +89,25 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let should_focus_feed = self
+                .ivars()
+                .controller
+                .borrow()
+                .upgrade()
+                .map(|c| !matches!(c.active_card(), Some((_, CardUiState::ExpandedEdit))))
+                .unwrap_or(true);
+            if should_focus_feed
+                && let Some(win) = self.window()
+            {
+                let _ = win.makeFirstResponder(Some(self));
+            }
+            unsafe {
+                let _: () = msg_send![super(self), mouseDown: event];
+            }
         }
 
         #[unsafe(method(setFrameSize:))]
@@ -183,6 +202,7 @@ struct FeedState {
     backup_worker: Option<BackupWorker>,
     palette: ThemePalette,
     search_query: String,
+    all_metas: Vec<CardMeta>,
     visible_metas: Vec<CardMeta>,
     id_to_index: HashMap<i64, usize>,
     fenwick: FenwickTree,
@@ -279,6 +299,7 @@ impl FeedController {
                 backup_worker,
                 palette,
                 search_query: String::new(),
+                all_metas: Vec::new(),
                 visible_metas: Vec::new(),
                 id_to_index: HashMap::new(),
                 fenwick: FenwickTree::from_heights(&[]),
@@ -387,7 +408,11 @@ impl FeedController {
     fn current_feed_width(&self) -> f64 {
         let clip_w = self.scroll_view.contentView().bounds().size.width;
         let doc_w = self.doc_view.frame().size.width;
-        clip_w.max(doc_w).max(320.0)
+        if clip_w >= 64.0 {
+            clip_w.max(320.0)
+        } else {
+            doc_w.max(320.0)
+        }
     }
 
     fn rebuild_indices_and_fenwick(st: &mut FeedState, feed_width: f64) {
@@ -499,7 +524,9 @@ impl FeedController {
             st.search_query.clear();
             st.preview_cache.clear();
             st.rendered_cache.clear();
-            st.visible_metas = st.db.load_visible_metas().unwrap_or_default();
+            let loaded = st.db.load_visible_metas().unwrap_or_default();
+            st.all_metas = loaded.clone();
+            st.visible_metas = loaded;
             Self::rebuild_indices_and_fenwick(&mut st, feed_width);
             st.visible_metas.len()
         };
@@ -512,18 +539,34 @@ impl FeedController {
     }
 
     pub fn scroll_to_bottom(&self) {
-        let vis_h = self.scroll_view.contentView().documentVisibleRect().size.height;
-        let feed_w = self.current_feed_width();
-        let total_h = {
-            let st = self.state.borrow();
-            (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING).max(vis_h)
-        };
-        self.doc_view.setFrameSize(NSSize::new(feed_w, total_h));
-        let target_y = (total_h - vis_h).max(0.0);
         let clip = self.scroll_view.contentView();
-        clip.scrollToPoint(NSPoint::new(0.0, target_y));
-        self.scroll_view.reflectScrolledClipView(&clip);
-        self.update_visible_cells(false);
+        let vis_h = clip.documentVisibleRect().size.height;
+        let feed_w = self.current_feed_width();
+        // Converge in up to 3 passes so TextKit-measured bottom cards are scrolled cleanly to their true bottom
+        for _ in 0..3 {
+            let total_before = {
+                let st = self.state.borrow();
+                (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING).max(vis_h)
+            };
+            self.doc_view.setFrameSize(NSSize::new(feed_w, total_before));
+            let target_y = (total_before - vis_h).max(0.0);
+            clip.scrollToPoint(NSPoint::new(0.0, target_y));
+            self.scroll_view.reflectScrolledClipView(&clip);
+            self.update_visible_cells(false);
+
+            let total_after = {
+                let st = self.state.borrow();
+                (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING).max(vis_h)
+            };
+            if (total_after - total_before).abs() <= 0.5 {
+                let final_y = (total_after - vis_h).max(0.0);
+                if (clip.documentVisibleRect().origin.y - final_y).abs() > 0.5 {
+                    clip.scrollToPoint(NSPoint::new(0.0, final_y));
+                    self.scroll_view.reflectScrolledClipView(&clip);
+                }
+                break;
+            }
+        }
     }
 
     fn scroll_to_y(&self, target_y: f64) {
@@ -609,6 +652,17 @@ impl FeedController {
 
         drop(_guard);
         self.update_visible_cells(true);
+
+        if let Some((anchor_idx, anchor_offset)) = anchor {
+            let new_y = {
+                let st = self.state.borrow();
+                TOP_PADDING + st.fenwick.prefix_sum(anchor_idx) + anchor_offset
+            };
+            let _g = LayoutGuard::try_enter(&self.in_layout);
+            self.scroll_to_y(new_y);
+            drop(_g);
+            self.update_visible_cells(false);
+        }
     }
 
     pub fn update_visible_cells(&self, force_rebind: bool) {
@@ -644,134 +698,173 @@ impl FeedController {
         }
         self.empty_label.setHidden(true);
 
-        // 1. Compute visible index range [first_idx..=last_idx] + pinned active card
-        let (first_idx, last_idx, active_card, to_recycle, missing_preview_ids) = {
-            let mut st = self.state.borrow_mut();
-            let count = st.visible_metas.len();
-            let min_y = (vis_rect.origin.y - TOP_PADDING - OVERSCAN_PX).max(0.0);
-            let max_y = (vis_rect.origin.y + vis_rect.size.height - TOP_PADDING + OVERSCAN_PX).max(0.0);
-            let first = st.fenwick.index_at_y(min_y);
-            let last = st.fenwick.index_at_y(max_y).min(count - 1);
-
-            let active = st.active_card;
-            let pinned_id = active.map(|(id, _)| id);
-
-            let mut wanted: HashSet<i64> = HashSet::with_capacity((last - first + 2).min(64));
-            for m in &st.visible_metas[first..=last] {
-                wanted.insert(m.id);
-            }
-            if let Some(pid) = pinned_id
-                && st.id_to_index.contains_key(&pid)
-            {
-                wanted.insert(pid);
-            }
-
-            let stale_ids: Vec<i64> = st
-                .mounted_cells
-                .keys()
-                .copied()
-                .filter(|id| !wanted.contains(id))
-                .collect();
-            let mut recycled = Vec::with_capacity(stale_ids.len());
-            for id in stale_ids {
-                if let Some(cell) = st.mounted_cells.remove(&id) {
-                    st.recycle_pool.push(cell.clone());
-                    recycled.push(cell);
-                }
-            }
-
-            let mut missing = Vec::new();
-            for idx in first..=last {
-                let card_id = st.visible_metas[idx].id;
-                if Some(card_id) == pinned_id {
-                    continue;
-                }
-                if st.preview_cache.get(card_id).is_none() {
-                    missing.push(card_id);
-                }
-            }
-
-            (first, last, active, recycled, missing)
+        // Capture top-visible card anchor before TextKit height refinement during normal scrolling
+        let scroll_anchor_before = if !force_rebind {
+            let st = self.state.borrow();
+            let top_y = (vis_rect.origin.y - TOP_PADDING).max(0.0);
+            let idx = st.fenwick.index_at_y(top_y);
+            Some((idx, st.fenwick.prefix_sum(idx)))
+        } else {
+            None
         };
 
-        for cell in to_recycle {
-            cell.cancel_timers();
-            cell.removeFromSuperview();
-        }
+        // Run up to 2 coverage passes in case TextKit height shrinkage pulls additional cards into viewport
+        for pass in 0..2 {
+            let pass_force = force_rebind && pass == 0;
+            // 1. Compute visible index range [first_idx..=last_idx] + pinned active card
+            let (first_idx, last_idx, active_card, to_recycle, missing_preview_ids) = {
+                let mut st = self.state.borrow_mut();
+                let count = st.visible_metas.len();
+                let min_y = (vis_rect.origin.y - TOP_PADDING - OVERSCAN_PX).max(0.0);
+                let max_y =
+                    (vis_rect.origin.y + vis_rect.size.height - TOP_PADDING + OVERSCAN_PX).max(0.0);
+                let first = st.fenwick.index_at_y(min_y);
+                let last = st.fenwick.index_at_y(max_y).min(count - 1);
 
-        // 2. Batch-load missing preview_head entries from SQLite
-        if !missing_preview_ids.is_empty() {
-            let loaded = self
-                .state
-                .borrow()
-                .db
-                .load_preview_heads(&missing_preview_ids)
-                .unwrap_or_default();
-            let mut st = self.state.borrow_mut();
-            for (id, head) in loaded {
-                st.preview_cache.insert(id, head);
-            }
-        }
+                let active = st.active_card;
+                let pinned_id = active.map(|(id, _)| id);
 
-        // 3. Collect cards to mount/layout (visible slice + pinned active card if outside slice)
-        let mut indices_to_process: Vec<usize> = (first_idx..=last_idx).collect();
-        if let Some((pid, _)) = active_card
-            && let Some(&pidx) = self.state.borrow().id_to_index.get(&pid)
-            && (pidx < first_idx || pidx > last_idx)
-        {
-            indices_to_process.push(pidx);
-        }
+                let mut wanted: HashSet<i64> = HashSet::with_capacity((last - first + 2).min(64));
+                for m in &st.visible_metas[first..=last] {
+                    wanted.insert(m.id);
+                }
+                if let Some(pid) = pinned_id
+                    && st.id_to_index.contains_key(&pid)
+                {
+                    wanted.insert(pid);
+                }
 
-        let editor = self.editor();
-        for idx in indices_to_process {
-            let (meta, ui_state, palette, query) = {
-                let st = self.state.borrow();
-                let Some(meta) = st.visible_metas.get(idx).cloned() else {
-                    continue;
-                };
-                let ui_state = match st.active_card {
-                    Some((aid, s)) if aid == meta.id => s,
-                    _ => CardUiState::CollapsedView,
-                };
-                (meta, ui_state, st.palette, st.search_query.clone())
+                let stale_ids: Vec<i64> = st
+                    .mounted_cells
+                    .keys()
+                    .copied()
+                    .filter(|id| !wanted.contains(id))
+                    .collect();
+                let mut recycled = Vec::with_capacity(stale_ids.len());
+                for id in stale_ids {
+                    if let Some(cell) = st.mounted_cells.remove(&id) {
+                        st.recycle_pool.push(cell.clone());
+                        recycled.push(cell);
+                    }
+                }
+
+                let mut missing = Vec::new();
+                for idx in first..=last {
+                    let card_id = st.visible_metas[idx].id;
+                    if Some(card_id) == pinned_id {
+                        continue;
+                    }
+                    if st.preview_cache.get(card_id).is_none() {
+                        missing.push(card_id);
+                    }
+                }
+
+                (first, last, active, recycled, missing)
             };
 
-            let (cell, newly_mounted) = self.acquire_cell(meta.id);
-            if !newly_mounted && !force_rebind {
-                continue;
+            for cell in to_recycle {
+                cell.cancel_timers();
+                cell.removeFromSuperview();
             }
 
-            match ui_state {
-                CardUiState::CollapsedView => {
-                    let preview_arc: Arc<String> = {
-                        let mut st = self.state.borrow_mut();
-                        if let Some(p) = st.preview_cache.get(meta.id) {
-                            p
-                        } else {
-                            let full = st.db.load_full_content(meta.id).unwrap_or_default();
-                            st.preview_cache.insert(meta.id, full)
-                        }
-                    };
-                    let rendered_arc: Arc<RenderedMarkdown> = {
-                        let mut st = self.state.borrow_mut();
-                        if let Some(r) = st.rendered_cache.get(meta.id) {
-                            r
-                        } else {
-                            let r = render_markdown(&preview_arc);
-                            st.rendered_cache.insert(meta.id, r)
-                        }
-                    };
-                    let attr = build_markdown_attributed_string(&rendered_arc, &query, &palette);
-                    cell.bind(&meta, CardUiState::CollapsedView, Some(&attr), palette);
-                    let (mut measured_h, overflowed) = cell.layout_for_width(feed_width, None);
+            // 2. Batch-load missing preview_head entries from SQLite
+            if !missing_preview_ids.is_empty() {
+                let loaded = self
+                    .state
+                    .borrow()
+                    .db
+                    .load_preview_heads(&missing_preview_ids)
+                    .unwrap_or_default();
+                let mut st = self.state.borrow_mut();
+                for (id, head) in loaded {
+                    st.preview_cache.insert(id, head);
+                }
+            }
 
-                    // Preview starvation fallback (Spec §5.2): load full content when >4096 chars
-                    // didn't overflow 10 lines or truncated mid-link/image.
-                    if needs_full_content_for_collapsed_preview(
-                        meta.char_count,
-                        &preview_arc,
-                        overflowed,
-                    ) {
+            // 3. Collect cards to mount/layout (visible slice + pinned active card if outside slice)
+            let mut indices_to_process: Vec<usize> = (first_idx..=last_idx).collect();
+            if pass == 0
+                && let Some((pid, _)) = active_card
+                && let Some(&pidx) = self.state.borrow().id_to_index.get(&pid)
+                && (pidx < first_idx || pidx > last_idx)
+            {
+                indices_to_process.push(pidx);
+            }
+
+            let editor = self.editor();
+            for idx in indices_to_process {
+                let (meta, ui_state, palette, query) = {
+                    let st = self.state.borrow();
+                    let Some(meta) = st.visible_metas.get(idx).cloned() else {
+                        continue;
+                    };
+                    let ui_state = match st.active_card {
+                        Some((aid, s)) if aid == meta.id => s,
+                        _ => CardUiState::CollapsedView,
+                    };
+                    (meta, ui_state, st.palette, st.search_query.clone())
+                };
+
+                let (cell, newly_mounted) = self.acquire_cell(meta.id);
+                if !newly_mounted && !pass_force {
+                    continue;
+                }
+
+                match ui_state {
+                    CardUiState::CollapsedView => {
+                        let preview_arc: Arc<String> = {
+                            let mut st = self.state.borrow_mut();
+                            if let Some(p) = st.preview_cache.get(meta.id) {
+                                p
+                            } else {
+                                let full = st.db.load_full_content(meta.id).unwrap_or_default();
+                                st.preview_cache.insert(meta.id, full)
+                            }
+                        };
+                        let rendered_arc: Arc<RenderedMarkdown> = {
+                            let mut st = self.state.borrow_mut();
+                            if let Some(r) = st.rendered_cache.get(meta.id) {
+                                r
+                            } else {
+                                let r = render_markdown(&preview_arc);
+                                st.rendered_cache.insert(meta.id, r)
+                            }
+                        };
+                        let attr =
+                            build_markdown_attributed_string(&rendered_arc, &query, &palette);
+                        cell.bind(&meta, CardUiState::CollapsedView, Some(&attr), palette);
+                        let (mut measured_h, overflowed) = cell.layout_for_width(feed_width, None);
+
+                        if needs_full_content_for_collapsed_preview(
+                            meta.char_count,
+                            &preview_arc,
+                            overflowed,
+                        ) {
+                            let full = self
+                                .state
+                                .borrow()
+                                .db
+                                .load_full_content(meta.id)
+                                .unwrap_or_default();
+                            let rendered_full = render_markdown(&full);
+                            let attr_full =
+                                build_markdown_attributed_string(&rendered_full, &query, &palette);
+                            {
+                                let mut st = self.state.borrow_mut();
+                                st.preview_cache.insert(meta.id, full);
+                                st.rendered_cache.insert(meta.id, rendered_full);
+                            }
+                            cell.bind(&meta, CardUiState::CollapsedView, Some(&attr_full), palette);
+                            let (h2, _) = cell.layout_for_width(feed_width, None);
+                            measured_h = h2;
+                        }
+
+                        let mut st = self.state.borrow_mut();
+                        if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
+                            st.fenwick.update_to(idx, measured_h);
+                        }
+                    }
+                    CardUiState::ExpandedView => {
                         let full = self
                             .state
                             .borrow()
@@ -779,47 +872,36 @@ impl FeedController {
                             .load_full_content(meta.id)
                             .unwrap_or_default();
                         let rendered_full = render_markdown(&full);
-                        let attr_full =
+                        let attr =
                             build_markdown_attributed_string(&rendered_full, &query, &palette);
-                        {
-                            let mut st = self.state.borrow_mut();
-                            st.preview_cache.insert(meta.id, full);
-                            st.rendered_cache.insert(meta.id, rendered_full);
+                        cell.bind(&meta, CardUiState::ExpandedView, Some(&attr), palette);
+                        let (measured_h, _) = cell.layout_for_width(feed_width, None);
+                        let mut st = self.state.borrow_mut();
+                        if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
+                            st.fenwick.update_to(idx, measured_h);
                         }
-                        cell.bind(&meta, CardUiState::CollapsedView, Some(&attr_full), palette);
-                        let (h2, _) = cell.layout_for_width(feed_width, None);
-                        measured_h = h2;
                     }
+                    CardUiState::ExpandedEdit => {
+                        cell.bind(&meta, CardUiState::ExpandedEdit, None, palette);
+                        let (measured_h, _) = cell.layout_for_width(feed_width, Some(&editor));
+                        let mut st = self.state.borrow_mut();
+                        if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
+                            st.fenwick.update_to(idx, measured_h);
+                        }
+                    }
+                }
+            }
 
-                    let mut st = self.state.borrow_mut();
-                    if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
-                        st.fenwick.update_to(idx, measured_h);
-                    }
-                }
-                CardUiState::ExpandedView => {
-                    let full = self
-                        .state
-                        .borrow()
-                        .db
-                        .load_full_content(meta.id)
-                        .unwrap_or_default();
-                    let rendered_full = render_markdown(&full);
-                    let attr = build_markdown_attributed_string(&rendered_full, &query, &palette);
-                    cell.bind(&meta, CardUiState::ExpandedView, Some(&attr), palette);
-                    let (measured_h, _) = cell.layout_for_width(feed_width, None);
-                    let mut st = self.state.borrow_mut();
-                    if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
-                        st.fenwick.update_to(idx, measured_h);
-                    }
-                }
-                CardUiState::ExpandedEdit => {
-                    cell.bind(&meta, CardUiState::ExpandedEdit, None, palette);
-                    let (measured_h, _) = cell.layout_for_width(feed_width, Some(&editor));
-                    let mut st = self.state.borrow_mut();
-                    if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
-                        st.fenwick.update_to(idx, measured_h);
-                    }
-                }
+            let needs_more_coverage = {
+                let st = self.state.borrow();
+                let count = st.visible_metas.len();
+                let max_y =
+                    (vis_rect.origin.y + vis_rect.size.height - TOP_PADDING + OVERSCAN_PX).max(0.0);
+                let new_last = st.fenwick.index_at_y(max_y).min(count - 1);
+                new_last > last_idx
+            };
+            if !needs_more_coverage {
+                break;
             }
         }
 
@@ -848,6 +930,15 @@ impl FeedController {
         }
         for (cell, rect) in frames_to_apply {
             cell.setFrame(rect);
+        }
+
+        // Compensate scroll offset if off-screen cards above the top visible card changed height
+        if let Some((anchor_idx, prefix_before)) = scroll_anchor_before {
+            let prefix_after = self.state.borrow().fenwick.prefix_sum(anchor_idx);
+            let delta = prefix_after - prefix_before;
+            if delta.abs() > 0.5 {
+                self.scroll_to_y(vis_rect.origin.y + delta);
+            }
         }
     }
 
@@ -952,6 +1043,7 @@ impl FeedController {
 
         self.state.borrow_mut().active_card = Some((card_id, CardUiState::ExpandedEdit));
         self.update_visible_cells(true);
+        editor.clear_undo_history();
 
         if let Some(win) = self.doc_view.window() {
             let _ = win.makeFirstResponder(Some(editor.view()));
@@ -998,15 +1090,23 @@ impl FeedController {
 
         let outcome = {
             let mut st = self.state.borrow_mut();
-            let res = st.db.finish_edit(card_id, &live_text, now_ms()).ok();
-            if let Some(ref fin) = res {
-                if let Some(&idx) = st.id_to_index.get(&card_id) {
-                    st.visible_metas[idx] = fin.meta.clone();
+            match st.db.finish_edit(card_id, &live_text, now_ms()) {
+                Ok(fin) => {
+                    if let Some(&idx) = st.id_to_index.get(&card_id) {
+                        st.visible_metas[idx] = fin.meta.clone();
+                    }
+                    if let Some(slot) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
+                        *slot = fin.meta.clone();
+                    }
+                    st.preview_cache.remove(card_id);
+                    st.rendered_cache.remove(card_id);
+                    Some(fin)
                 }
-                st.preview_cache.remove(card_id);
-                st.rendered_cache.remove(card_id);
+                Err(e) => {
+                    eprintln!("ropad: failed to save card {card_id}: {e}");
+                    None
+                }
             }
-            res
         };
         if outcome.is_some() {
             self.update_visible_cells(true);
@@ -1014,9 +1114,6 @@ impl FeedController {
     }
 
     pub fn finish_edit(&self, restore_feed_focus: bool) {
-        let editor = self.editor();
-        editor.cancel_draft_timer();
-
         let active = self.state.borrow().active_card;
         let Some((card_id, CardUiState::ExpandedEdit)) = active else {
             if restore_feed_focus
@@ -1027,33 +1124,48 @@ impl FeedController {
             return;
         };
 
+        let editor = self.editor();
         let vis_top = self.scroll_view.contentView().documentVisibleRect().origin.y;
         let card_top_before = self.card_top_y(card_id);
-
         let live_text = editor.current_text();
-        editor.detach();
 
-        {
+        // Commit SQLite transaction BEFORE detaching editor so I/O failures never discard live text
+        let (version_created, active_query) = {
             let mut st = self.state.borrow_mut();
-            if let Ok(fin) = st.db.finish_edit(card_id, &live_text, now_ms())
-                && let Some(&idx) = st.id_to_index.get(&card_id)
-            {
-                st.visible_metas[idx] = fin.meta;
+            let fin = match st.db.finish_edit(card_id, &live_text, now_ms()) {
+                Ok(fin) => fin,
+                Err(e) => {
+                    eprintln!("ropad: failed to save card {card_id}: {e}");
+                    return;
+                }
+            };
+            if let Some(&idx) = st.id_to_index.get(&card_id) {
+                st.visible_metas[idx] = fin.meta.clone();
+            }
+            if let Some(slot) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
+                *slot = fin.meta;
             }
             st.preview_cache.remove(card_id);
             st.rendered_cache.remove(card_id);
             st.active_card = None;
-        }
+            (fin.version_created, st.search_query.clone())
+        };
 
-        self.update_visible_cells(true);
+        editor.cancel_draft_timer();
+        editor.detach();
 
-        // If collapsing a tall card whose top was scrolled above viewport, scroll back to its top
-        if let Some(top_y) = card_top_before
-            && top_y < vis_top
-            && let Some(new_top) = self.card_top_y(card_id)
-        {
-            self.scroll_to_y((new_top - TOP_PADDING).max(0.0));
-            self.update_visible_cells(false);
+        if version_created && !active_query.trim().is_empty() {
+            self.refresh_active_search_results();
+        } else {
+            self.update_visible_cells(true);
+            // If collapsing a tall card whose top was scrolled above viewport, scroll back to its top
+            if let Some(top_y) = card_top_before
+                && top_y < vis_top
+                && let Some(new_top) = self.card_top_y(card_id)
+            {
+                self.scroll_to_y((new_top - TOP_PADDING).max(0.0));
+                self.update_visible_cells(false);
+            }
         }
 
         if restore_feed_focus
@@ -1148,6 +1260,9 @@ impl FeedController {
                 if let Some(&idx) = st.id_to_index.get(&card_id) {
                     st.visible_metas[idx] = meta.clone();
                 }
+                if let Some(slot) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
+                    *slot = meta.clone();
+                }
                 st.preview_cache.remove(card_id);
                 st.rendered_cache.remove(card_id);
             }
@@ -1156,7 +1271,7 @@ impl FeedController {
 
         if restored_ok {
             if !active_query.trim().is_empty() {
-                self.apply_search_query(active_query);
+                self.refresh_active_search_results();
             } else {
                 self.update_visible_cells(true);
             }
@@ -1198,6 +1313,7 @@ impl FeedController {
             let detached = st.mounted_cells.remove(&card_id).inspect(|c| {
                 st.recycle_pool.push(c.clone());
             });
+            st.all_metas.retain(|m| m.id != card_id);
             st.visible_metas.retain(|m| m.id != card_id);
             Self::rebuild_indices_and_fenwick(&mut st, feed_width);
             (detached, st.visible_metas.len())
@@ -1241,10 +1357,11 @@ impl FeedController {
                 worker.trigger();
             }
 
+            st.all_metas.push(outcome.meta.clone());
             if !st.search_query.trim().is_empty() {
                 st.search_query.clear();
                 st.rendered_cache.clear();
-                st.visible_metas = st.db.load_visible_metas().unwrap_or_default();
+                st.visible_metas = st.all_metas.clone();
                 Self::rebuild_indices_and_fenwick(&mut st, feed_width);
                 (true, st.visible_metas.len())
             } else {
@@ -1266,10 +1383,35 @@ impl FeedController {
 
         if was_searching {
             self.recycle_all_mounted();
+            self.update_visible_cells(true);
         }
         self.notify_chrome(new_count, was_searching);
         self.scroll_to_bottom();
-        self.update_visible_cells(was_searching);
+    }
+
+    fn refresh_active_search_results(&self) {
+        self.recycle_all_mounted();
+        let feed_width = self.current_feed_width();
+        let count = {
+            let mut st = self.state.borrow_mut();
+            st.rendered_cache.clear();
+            let matched_ids: HashSet<i64> = st
+                .db
+                .search_visible_ids(&st.search_query)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            st.visible_metas = st
+                .all_metas
+                .iter()
+                .filter(|m| matched_ids.contains(&m.id))
+                .cloned()
+                .collect();
+            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
+            st.visible_metas.len()
+        };
+        self.notify_chrome(count, false);
+        self.update_visible_cells(true);
     }
 
     pub fn apply_search_query(&self, query: String) {
@@ -1283,10 +1425,9 @@ impl FeedController {
             st.search_query = query;
             st.rendered_cache.clear();
 
-            let all_metas = st.db.load_visible_metas().unwrap_or_default();
             let cleared = st.search_query.trim().is_empty();
             if cleared {
-                st.visible_metas = all_metas;
+                st.visible_metas = st.all_metas.clone();
             } else {
                 let matched_ids: HashSet<i64> = st
                     .db
@@ -1294,9 +1435,11 @@ impl FeedController {
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
-                st.visible_metas = all_metas
-                    .into_iter()
+                st.visible_metas = st
+                    .all_metas
+                    .iter()
                     .filter(|m| matched_ids.contains(&m.id))
+                    .cloned()
                     .collect();
             }
             Self::rebuild_indices_and_fenwick(&mut st, feed_width);
@@ -1305,11 +1448,12 @@ impl FeedController {
 
         self.notify_chrome(count, false);
         if is_cleared {
+            self.update_visible_cells(true);
             self.scroll_to_bottom();
         } else {
             self.scroll_to_y(0.0);
+            self.update_visible_cells(true);
         }
-        self.update_visible_cells(true);
     }
 
     pub fn apply_theme(&self, palette: ThemePalette) {
