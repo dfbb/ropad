@@ -1,4 +1,4 @@
 /target*
 /dist
 /.superpowers/
-/.DS_Store
+.DS_Store

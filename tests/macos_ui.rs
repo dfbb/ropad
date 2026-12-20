@@ -3,19 +3,38 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use objc2::sel;
     use objc2_app_kit::NSApplication;
     use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
     use ropad::core::db::RopadDb;
+    use ropad::core::fonts::{
+        DEFAULT_FONT_SIZE, EMBEDDED_FONT_BOLD_PS, EMBEDDED_FONT_REGULAR_PS,
+    };
     use ropad::core::theme::resolve_theme;
-    use ropad::macos::app::build_main_menu;
-    use ropad::macos::card_view::CardUiState;
+    use ropad::macos::app::{CopyTipToastView, build_main_menu};
+    use ropad::macos::card_view::{CardUiState, FOOTER_ACTION_GAP};
     use ropad::macos::feed_view::FeedController;
+    use ropad::macos::style::{default_bold_font, default_regular_font};
 
     let mtm = MainThreadMarker::new().expect("macos_ui must run on OS main thread");
     // Ensure NSApplication singleton is initialized for AppKit views/menus in headless tests
     let _app = NSApplication::sharedApplication(mtm);
+
+    // 0. Embedded JetBrains Mono Regular & Bold fonts must register in CoreText without system install
+    {
+        assert_eq!(
+            default_regular_font(14.0).fontName().to_string(),
+            EMBEDDED_FONT_REGULAR_PS
+        );
+        assert_eq!(
+            default_bold_font(14.0).fontName().to_string(),
+            EMBEDDED_FONT_BOLD_PS
+        );
+    }
 
     // 1. Virtualized feed bounds, active-card pinning, search, and soft-delete
     {
@@ -72,7 +91,9 @@ fn main() {
         assert_eq!(feed.visible_card_count(), 200);
 
         // Verify scroll_to_bottom converges cleanly even after pasting tall multi-heading CJK cards
-        feed.insert_pasted_text(&("# 超长中文标题与动态折行测试\n".to_string() + &"这是一段在窄窗口中会折成多行的中文长段落内容。".repeat(25)));
+        let tall_text =
+            "# 超长中文标题与动态折行测试\n".to_string() + &"这是一段在窄窗口中会折成多行的中文长段落内容。".repeat(25);
+        feed.insert_pasted_text(&tall_text);
         let vis_rect = feed.scroll_view().contentView().documentVisibleRect();
         let doc_h = feed.document_view().frame().size.height;
         let expected_bottom_y = (doc_h - vis_rect.size.height).max(0.0);
@@ -83,6 +104,62 @@ fn main() {
             expected_bottom_y
         );
 
+        // Verify uniform spacing across all visible bottom-right footer icons (Delete / Expand / Copy)
+        let newest_id = 201i64;
+        let newest_cell = feed
+            .mounted_cell_for_card(newest_id)
+            .expect("newest tall card must be mounted at bottom");
+        let btn_frames = newest_cell.visible_footer_button_frames();
+        assert_eq!(
+            btn_frames.len(),
+            3,
+            "overflowing v1 card must display 3 bottom-right icons (Delete, Expand, Copy)"
+        );
+        let gap_01 = btn_frames[1].origin.x - (btn_frames[0].origin.x + btn_frames[0].size.width);
+        let gap_12 = btn_frames[2].origin.x - (btn_frames[1].origin.x + btn_frames[1].size.width);
+        assert!(
+            (gap_01 - FOOTER_ACTION_GAP).abs() < 1e-4 && (gap_12 - FOOTER_ACTION_GAP).abs() < 1e-4,
+            "bottom-right 3 action icons must have identical spacing ({FOOTER_ACTION_GAP}pt), got {gap_01} and {gap_12}"
+        );
+
+        // Verify dynamic font-size configuration persists to SQLite and grows measured card height
+        assert_eq!(feed.font_size(), DEFAULT_FONT_SIZE);
+        let doc_h_at_14 = feed.document_view().frame().size.height;
+        feed.apply_font_size(20.0);
+        assert_eq!(feed.font_size(), 20.0);
+        assert_eq!(feed.get_setting("font_size").as_deref(), Some("20"));
+        let doc_h_at_20 = feed.document_view().frame().size.height;
+        assert!(
+            doc_h_at_20 > doc_h_at_14,
+            "increasing font size from 14pt to 20pt must increase measured feed height ({doc_h_at_20} vs {doc_h_at_14})"
+        );
+        feed.apply_font_size(DEFAULT_FONT_SIZE);
+
+        // Verify clicking Copy fires bottom-right char-count tip toast with exact character count
+        let toast = CopyTipToastView::new(mtm, palette);
+        let captured_tip: Rc<RefCell<Option<(usize, String)>>> = Rc::new(RefCell::new(None));
+        let captured_cb = Rc::clone(&captured_tip);
+        let toast_cb = toast.clone();
+        feed.set_copy_tip_callback(Box::new(move |cnt, msg| {
+            toast_cb.show_tip(
+                &msg,
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 820.0)),
+            );
+            *captured_cb.borrow_mut() = Some((cnt, msg));
+        }));
+        let expected_chars = tall_text.chars().count();
+        let copied_chars = feed.copy_card(newest_id);
+        assert_eq!(copied_chars, expected_chars);
+        assert_eq!(
+            *captured_tip.borrow(),
+            Some((expected_chars, format!("已拷贝 {expected_chars} 字")))
+        );
+        assert_eq!(
+            toast.visible_tip_text(),
+            Some(format!("已拷贝 {expected_chars} 字"))
+        );
+        toast.cancel_timer();
+
         // Soft-delete decrements visible cards cleanly
         feed.soft_delete_card_without_prompt(card5_id);
         assert_eq!(feed.visible_card_count(), 200);
@@ -91,9 +168,21 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 2. Responder-chain Edit menu verification (target = None)
+    // 2. Responder-chain App & Edit menu verification (target = None)
     {
         let main_menu = build_main_menu(mtm);
+        let app_submenu = main_menu
+            .itemAtIndex(0)
+            .and_then(|item| item.submenu())
+            .expect("Ropad submenu must exist at index 0");
+        let settings_idx = unsafe {
+            app_submenu.indexOfItemWithTarget_andAction(None, Some(sel!(ropadOpenSettings:)))
+        };
+        assert!(
+            settings_idx >= 0,
+            "App menu missing Settings… (⌘,) responder-chain item"
+        );
+
         let edit_submenu = main_menu
             .itemAtIndex(1)
             .and_then(|item| item.submenu())

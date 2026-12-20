@@ -1,17 +1,85 @@
+use std::ffi::c_void;
+use std::sync::Once;
+
+use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::AnyThread;
+#[allow(deprecated)]
+use objc2_app_kit::NSObliquenessAttributeName;
 use objc2_app_kit::{
     NSBackgroundColorAttributeName, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace, NSFont,
-    NSFontAttributeName, NSFontDescriptorSymbolicTraits, NSForegroundColorAttributeName, NSImage,
-    NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSStrikethroughStyleAttributeName, NSUnderlineStyle, NSUnderlineStyleAttributeName,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSLineBreakMode,
+    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName,
+    NSUnderlineStyle, NSUnderlineStyleAttributeName,
 };
 use objc2_foundation::{NSMutableAttributedString, NSNumber, NSRange, NSSize, NSString};
 
+use crate::core::fonts::{
+    EMBEDDED_FONT_BOLD_PS, EMBEDDED_FONT_REGULAR_PS, JETBRAINS_MONO_BOLD_TTF,
+    JETBRAINS_MONO_REGULAR_TTF, clamp_font_size,
+};
 use crate::core::icons::{ICON_SIZE, PixelIcon, rasterize_icon_rgba};
 use crate::core::markdown::{RenderedMarkdown, SpanKind, find_utf16_highlight_ranges};
 use crate::core::theme::{Rgb, ThemePalette};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGDataProviderCreateWithData(
+        info: *mut c_void,
+        data: *const c_void,
+        size: usize,
+        release_data: *const c_void,
+    ) -> *mut c_void;
+    fn CGDataProviderRelease(provider: *mut c_void);
+    fn CGFontCreateWithDataProvider(provider: *mut c_void) -> *mut c_void;
+    fn CGFontRelease(font: *mut c_void);
+}
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontManagerRegisterGraphicsFont(font: *mut c_void, error: *mut *mut c_void) -> bool;
+}
+
+fn register_ttf_bytes_in_memory(ttf: &'static [u8]) {
+    unsafe {
+        let provider = CGDataProviderCreateWithData(
+            std::ptr::null_mut(),
+            ttf.as_ptr().cast::<c_void>(),
+            ttf.len(),
+            std::ptr::null(),
+        );
+        if provider.is_null() {
+            return;
+        }
+        let cg_font = CGFontCreateWithDataProvider(provider);
+        CGDataProviderRelease(provider);
+        if cg_font.is_null() {
+            return;
+        }
+        let _ = CTFontManagerRegisterGraphicsFont(cg_font, std::ptr::null_mut());
+        CGFontRelease(cg_font);
+    }
+}
+
+pub fn ensure_embedded_fonts_registered() {
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| {
+        register_ttf_bytes_in_memory(JETBRAINS_MONO_REGULAR_TTF);
+        register_ttf_bytes_in_memory(JETBRAINS_MONO_BOLD_TTF);
+    });
+}
+
+pub fn default_regular_font(size: f64) -> Retained<NSFont> {
+    ensure_embedded_fonts_registered();
+    NSFont::fontWithName_size(&NSString::from_str(EMBEDDED_FONT_REGULAR_PS), size)
+        .unwrap_or_else(|| NSFont::monospacedSystemFontOfSize_weight(size, 0.0))
+}
+
+pub fn default_bold_font(size: f64) -> Retained<NSFont> {
+    ensure_embedded_fonts_registered();
+    NSFont::fontWithName_size(&NSString::from_str(EMBEDDED_FONT_BOLD_PS), size)
+        .unwrap_or_else(|| NSFont::monospacedSystemFontOfSize_weight(size, 0.4))
+}
 
 pub fn ns_color(rgb: Rgb, alpha: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(
@@ -41,13 +109,8 @@ pub fn format_local_timestamp_ms(ms: i64) -> String {
     )
 }
 
-pub fn build_pixel_ns_image(
-    icon: PixelIcon,
-    primary: Rgb,
-    outline: Rgb,
-    accent: Rgb,
-) -> Retained<NSImage> {
-    let rgba = rasterize_icon_rgba(icon, primary, outline, accent);
+pub fn build_pixel_ns_image(icon: PixelIcon, hover: bool) -> Retained<NSImage> {
+    let rgba = rasterize_icon_rgba(icon, hover);
     let mut premul = [0u8; ICON_SIZE * ICON_SIZE * 4];
     for (dst, src) in premul.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
         if src[3] == 0 {
@@ -87,36 +150,31 @@ pub fn build_pixel_ns_image(
     img
 }
 
-fn apply_symbolic_trait(
+fn apply_bold_font_preserving_size(
     attr: &NSMutableAttributedString,
     range: NSRange,
-    trait_flag: NSFontDescriptorSymbolicTraits,
-    fallback_font: &NSFont,
+    fallback_size: f64,
 ) {
     let end = range.location + range.length;
     let mut pos = range.location;
     while pos < end {
         let mut eff = NSRange::new(0, 0);
-        let existing = unsafe {
-            attr.attribute_atIndex_effectiveRange(NSFontAttributeName, pos, &mut eff)
-        };
+        let existing =
+            unsafe { attr.attribute_atIndex_effectiveRange(NSFontAttributeName, pos, &mut eff) };
         let run_end = (eff.location + eff.length).min(end).max(pos + 1);
-        let base_font = existing
+        let pt_size = existing
             .as_deref()
             .and_then(|obj| obj.downcast_ref::<NSFont>())
-            .unwrap_or(fallback_font);
-        let desc = base_font.fontDescriptor();
-        let combined = desc.symbolicTraits() | trait_flag;
-        let new_desc = desc.fontDescriptorWithSymbolicTraits(combined);
-        if let Some(new_font) = NSFont::fontWithDescriptor_size(&new_desc, base_font.pointSize()) {
-            let val: &AnyObject = &new_font;
-            unsafe {
-                attr.addAttribute_value_range(
-                    NSFontAttributeName,
-                    val,
-                    NSRange::new(pos, run_end - pos),
-                );
-            }
+            .map(|f| f.pointSize())
+            .unwrap_or(fallback_size);
+        let bold_font = default_bold_font(pt_size);
+        let val: &AnyObject = &bold_font;
+        unsafe {
+            attr.addAttribute_value_range(
+                NSFontAttributeName,
+                val,
+                NSRange::new(pos, run_end - pos),
+            );
         }
         pos = run_end;
     }
@@ -126,26 +184,30 @@ pub fn build_markdown_attributed_string(
     rendered: &RenderedMarkdown,
     query: &str,
     palette: &ThemePalette,
+    font_size: f64,
 ) -> Retained<NSMutableAttributedString> {
     let ns_text = NSString::from_str(&rendered.display_text);
-    let attr = NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &ns_text);
+    let attr =
+        NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &ns_text);
     let total_len = rendered.utf16_len;
     if total_len == 0 {
         return attr;
     }
 
+    let base_size = clamp_font_size(font_size);
     let full_range = NSRange::new(0, total_len);
-    let body_font = NSFont::systemFontOfSize(14.0);
-    let mono_font = NSFont::monospacedSystemFontOfSize_weight(13.0, 0.0);
+    let body_font = default_regular_font(base_size);
+    let code_font = default_regular_font(base_size);
     let fg_color = ns_color(palette.fg, 1.0);
     let muted_color = ns_color(palette.fg_muted, 1.0);
     let accent_color = ns_color(palette.accent, 1.0);
     let code_fg_color = ns_color(palette.code_fg, 1.0);
     let code_bg_color = ns_color(palette.code_bg, 1.0);
     let single_style = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
+    let oblique_slant = NSNumber::numberWithDouble(0.16);
 
     let para = NSMutableParagraphStyle::new();
-    para.setLineSpacing(4.0);
+    para.setLineSpacing((base_size * 0.28).round().max(3.0));
     para.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
 
     unsafe {
@@ -163,14 +225,14 @@ pub fn build_markdown_attributed_string(
         let range = NSRange::new(start, end - start);
         match span.kind {
             SpanKind::Heading(level) => {
-                let size = match level {
-                    1 => 20.0,
-                    2 => 18.0,
-                    3 => 16.0,
-                    4 => 15.0,
-                    _ => 14.0,
+                let scale = match level {
+                    1 => 1.42,
+                    2 => 1.28,
+                    3 => 1.15,
+                    4 => 1.07,
+                    _ => 1.0,
                 };
-                let h_font = NSFont::boldSystemFontOfSize(size);
+                let h_font = default_bold_font((base_size * scale).round());
                 unsafe {
                     attr.addAttribute_value_range(NSFontAttributeName, &h_font, range);
                     attr.addAttribute_value_range(
@@ -181,35 +243,23 @@ pub fn build_markdown_attributed_string(
                 }
             }
             SpanKind::Bold => {
-                apply_symbolic_trait(
-                    &attr,
-                    range,
-                    NSFontDescriptorSymbolicTraits::TraitBold,
-                    &body_font,
-                );
+                apply_bold_font_preserving_size(&attr, range, base_size);
             }
-            SpanKind::Italic => {
-                apply_symbolic_trait(
-                    &attr,
-                    range,
-                    NSFontDescriptorSymbolicTraits::TraitItalic,
-                    &body_font,
-                );
-            }
+            SpanKind::Italic => unsafe {
+                #[allow(deprecated)]
+                let key = NSObliquenessAttributeName;
+                attr.addAttribute_value_range(key, &oblique_slant, range);
+            },
             SpanKind::Strikethrough => unsafe {
                 attr.addAttribute_value_range(
                     NSStrikethroughStyleAttributeName,
                     &single_style,
                     range,
                 );
-                attr.addAttribute_value_range(
-                    NSForegroundColorAttributeName,
-                    &muted_color,
-                    range,
-                );
+                attr.addAttribute_value_range(NSForegroundColorAttributeName, &muted_color, range);
             },
             SpanKind::InlineCode | SpanKind::CodeBlock => unsafe {
-                attr.addAttribute_value_range(NSFontAttributeName, &mono_font, range);
+                attr.addAttribute_value_range(NSFontAttributeName, &code_font, range);
                 attr.addAttribute_value_range(
                     NSForegroundColorAttributeName,
                     &code_fg_color,
@@ -222,11 +272,7 @@ pub fn build_markdown_attributed_string(
                 );
             },
             SpanKind::BlockQuote | SpanKind::ThematicBreak => unsafe {
-                attr.addAttribute_value_range(
-                    NSForegroundColorAttributeName,
-                    &muted_color,
-                    range,
-                );
+                attr.addAttribute_value_range(NSForegroundColorAttributeName, &muted_color, range);
             },
             SpanKind::Link => unsafe {
                 attr.addAttribute_value_range(
@@ -262,9 +308,15 @@ pub fn build_markdown_attributed_string(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fonts::DEFAULT_FONT_SIZE;
 
     #[test]
-    fn test_attributed_string_utf16_length_and_timestamp_format() {
+    fn test_embedded_fonts_and_attributed_string_utf16_length() {
+        let reg = default_regular_font(14.0);
+        let bold = default_bold_font(14.0);
+        assert_eq!(reg.fontName().to_string(), EMBEDDED_FONT_REGULAR_PS);
+        assert_eq!(bold.fontName().to_string(), EMBEDDED_FONT_BOLD_PS);
+
         let ts = format_local_timestamp_ms(1_734_600_000_000);
         assert_eq!(ts.len(), 19);
         assert_eq!(&ts[4..5], "-");
@@ -272,17 +324,14 @@ mod tests {
 
         let palette = crate::core::theme::resolve_theme(Some("Catppuccin Mocha"), true);
         let md = crate::core::markdown::render_markdown(
-            "# 标题 🦀\n**粗体** ![img](https://x/y.png) `code`",
+            "# 标题 🦀\n**粗体** *斜体* ![img](https://x/y.png) `code`",
         );
-        let attr = build_markdown_attributed_string(&md, "粗体", &palette);
-        assert_eq!(attr.length(), md.utf16_len);
+        let attr14 = build_markdown_attributed_string(&md, "粗体", &palette, DEFAULT_FONT_SIZE);
+        let attr22 = build_markdown_attributed_string(&md, "粗体", &palette, 22.0);
+        assert_eq!(attr14.length(), md.utf16_len);
+        assert_eq!(attr22.length(), md.utf16_len);
 
-        let img = build_pixel_ns_image(
-            crate::core::icons::PixelIcon::Copy,
-            palette.fg_muted,
-            palette.border,
-            palette.accent,
-        );
+        let img = build_pixel_ns_image(crate::core::icons::PixelIcon::Copy, false);
         assert_eq!(img.size().width, 16.0);
         assert_eq!(img.size().height, 16.0);
     }

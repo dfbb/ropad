@@ -5,7 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSCompositingOperation, NSCursor, NSEvent, NSFont, NSGraphicsContext, NSImage,
+    NSBezierPath, NSCompositingOperation, NSCursor, NSEvent, NSGraphicsContext, NSImage,
     NSImageInterpolation, NSLayoutManager, NSLineBreakMode, NSMenu, NSMenuItem, NSTextContainer,
     NSTextDelegate, NSTextField, NSTextStorage, NSTextView, NSTextViewDelegate, NSTrackingArea,
     NSTrackingAreaOptions, NSView,
@@ -16,9 +16,13 @@ use objc2_foundation::{
 };
 
 use crate::core::db::{CardMeta, CardVersion};
+use crate::core::fonts::clamp_font_size;
 use crate::core::icons::PixelIcon;
 use crate::core::theme::ThemePalette;
-use crate::macos::style::{build_pixel_ns_image, format_local_timestamp_ms, ns_color};
+use crate::macos::style::{
+    build_pixel_ns_image, default_bold_font, default_regular_font, format_local_timestamp_ms,
+    ns_color,
+};
 
 pub const CARD_OUTER_MARGIN_X: f64 = 16.0;
 pub const CARD_OUTER_GAP_Y: f64 = 10.0;
@@ -27,6 +31,8 @@ pub const CARD_HEADER_HEIGHT: f64 = 28.0;
 pub const CARD_BODY_TOP_GAP: f64 = 6.0;
 pub const CARD_BODY_BOTTOM_GAP: f64 = 6.0;
 pub const CARD_FOOTER_HEIGHT: f64 = 30.0;
+pub const FOOTER_ACTION_BTN_SIZE: f64 = 24.0;
+pub const FOOTER_ACTION_GAP: f64 = 8.0;
 pub const CARD_CHROME_HEIGHT: f64 =
     CARD_HEADER_HEIGHT + CARD_BODY_TOP_GAP + CARD_BODY_BOTTOM_GAP + CARD_FOOTER_HEIGHT + CARD_OUTER_GAP_Y;
 
@@ -175,7 +181,14 @@ define_class!(
             let st = self.ivars().state.borrow();
             let bounds = self.bounds();
             if st.hovered {
-                ns_color(st.palette.hover_bg, 1.0).setFill();
+                if st.is_danger {
+                    ns_color(st.palette.danger, 0.20).setFill();
+                } else {
+                    ns_color(st.palette.hover_bg, 1.0).setFill();
+                }
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 5.0, 5.0).fill();
+            } else if st.is_accent_active {
+                ns_color(st.palette.accent, 0.16).setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 5.0, 5.0).fill();
             }
 
@@ -209,24 +222,11 @@ define_class!(
 );
 
 impl PixelIconButton {
-    fn build_images(
-        icon: PixelIcon,
-        palette: &ThemePalette,
-        is_danger: bool,
-        is_accent_active: bool,
-    ) -> (Retained<NSImage>, Retained<NSImage>) {
-        let normal_primary = if is_accent_active {
-            palette.accent
-        } else {
-            palette.fg_muted
-        };
-        let normal = build_pixel_ns_image(icon, normal_primary, palette.border, palette.accent);
-        let hover = if is_danger {
-            build_pixel_ns_image(icon, palette.danger, palette.danger, palette.danger)
-        } else {
-            build_pixel_ns_image(icon, palette.fg, palette.border, palette.accent)
-        };
-        (normal, hover)
+    fn build_images(icon: PixelIcon) -> (Retained<NSImage>, Retained<NSImage>) {
+        (
+            build_pixel_ns_image(icon, false),
+            build_pixel_ns_image(icon, true),
+        )
     }
 
     pub fn new(
@@ -236,7 +236,7 @@ impl PixelIconButton {
         is_danger: bool,
         on_click: Rc<dyn Fn(&PixelIconButton)>,
     ) -> Retained<Self> {
-        let (normal_img, hover_img) = Self::build_images(icon, &palette, is_danger, false);
+        let (normal_img, hover_img) = Self::build_images(icon);
         let this = mtm.alloc::<Self>().set_ivars(PixelIconButtonIvars {
             state: RefCell::new(PixelIconButtonState {
                 icon,
@@ -260,25 +260,19 @@ impl PixelIconButton {
             if st.icon == icon && st.is_accent_active == is_accent_active {
                 return;
             }
-            st.icon = icon;
+            if st.icon != icon {
+                let (normal, hover) = Self::build_images(icon);
+                st.normal_img = normal;
+                st.hover_img = hover;
+                st.icon = icon;
+            }
             st.is_accent_active = is_accent_active;
-            let (normal, hover) =
-                Self::build_images(icon, &st.palette, st.is_danger, is_accent_active);
-            st.normal_img = normal;
-            st.hover_img = hover;
         }
         self.setNeedsDisplay(true);
     }
 
     pub fn apply_theme(&self, palette: ThemePalette) {
-        {
-            let mut st = self.ivars().state.borrow_mut();
-            st.palette = palette;
-            let (normal, hover) =
-                Self::build_images(st.icon, &st.palette, st.is_danger, st.is_accent_active);
-            st.normal_img = normal;
-            st.hover_img = hover;
-        }
+        self.ivars().state.borrow_mut().palette = palette;
         self.setNeedsDisplay(true);
     }
 
@@ -550,10 +544,12 @@ fn measure_text_view_height(tv: &NSTextView) -> f64 {
 pub struct SharedCardEditor {
     text_view: Retained<NSTextView>,
     delegate: Retained<CardEditorDelegate>,
+    font_size: Cell<f64>,
 }
 
 impl SharedCardEditor {
-    pub fn new(mtm: MainThreadMarker, callbacks: EditorCallbacks) -> Self {
+    pub fn new(mtm: MainThreadMarker, callbacks: EditorCallbacks, font_size: f64) -> Self {
+        let initial_size = clamp_font_size(font_size);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 40.0));
         let tv = NSTextView::initWithFrame(mtm.alloc(), frame);
         tv.setRichText(false);
@@ -570,7 +566,7 @@ impl SharedCardEditor {
         tv.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
         tv.setDrawsBackground(false);
         tv.setTextContainerInset(NSSize::new(0.0, 0.0));
-        tv.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(13.0, 0.0)));
+        tv.setFont(Some(&default_regular_font(initial_size)));
 
         unsafe {
             if let Some(tc) = tv.textContainer() {
@@ -590,6 +586,7 @@ impl SharedCardEditor {
         Self {
             text_view: tv,
             delegate,
+            font_size: Cell::new(initial_size),
         }
     }
 
@@ -597,13 +594,20 @@ impl SharedCardEditor {
         &self.text_view
     }
 
-    pub fn bind(&self, card_id: i64, text: &str, width: f64, palette: &ThemePalette) -> f64 {
+    pub fn bind(
+        &self,
+        card_id: i64,
+        text: &str,
+        width: f64,
+        palette: &ThemePalette,
+        font_size: f64,
+    ) -> f64 {
         self.delegate.cancel_draft_timer();
         let iv = self.delegate.ivars();
         iv.suppress_change.set(true);
         iv.bound_card_id.set(Some(card_id));
 
-        self.apply_theme(palette);
+        self.apply_style(palette, font_size);
         let ns_text = NSString::from_str(text);
         self.text_view.setString(&ns_text);
         if let Some(um) = self.text_view.undoManager() {
@@ -632,13 +636,22 @@ impl SharedCardEditor {
         h
     }
 
-    pub fn apply_theme(&self, palette: &ThemePalette) {
-        self.text_view
-            .setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(13.0, 0.0)));
+    pub fn apply_style(&self, palette: &ThemePalette, font_size: f64) {
+        let size = clamp_font_size(font_size);
+        self.font_size.set(size);
+        let iv = self.delegate.ivars();
+        let prev_suppress = iv.suppress_change.get();
+        iv.suppress_change.set(true);
+        self.text_view.setFont(Some(&default_regular_font(size)));
         self.text_view
             .setTextColor(Some(&ns_color(palette.fg, 1.0)));
         self.text_view
             .setInsertionPointColor(Some(&ns_color(palette.accent, 1.0)));
+        iv.suppress_change.set(prev_suppress);
+    }
+
+    pub fn apply_theme(&self, palette: &ThemePalette) {
+        self.apply_style(palette, self.font_size.get());
     }
 
     pub fn current_text(&self) -> String {
@@ -801,7 +814,7 @@ impl CardCellView {
         callbacks: CardActionCallbacks,
     ) -> Retained<Self> {
         let timestamp_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        timestamp_label.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.5, 0.0)));
+        timestamp_label.setFont(Some(&default_regular_font(11.5)));
         timestamp_label.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
         timestamp_label.setDrawsBackground(false);
         timestamp_label.setBezeled(false);
@@ -809,7 +822,7 @@ impl CardCellView {
         timestamp_label.setSelectable(false);
 
         let version_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        version_label.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.23)));
+        version_label.setFont(Some(&default_bold_font(11.0)));
         version_label.setTextColor(Some(&ns_color(palette.accent, 1.0)));
         version_label.setDrawsBackground(false);
         version_label.setBezeled(false);
@@ -1116,11 +1129,11 @@ impl CardCellView {
 
         iv.state.borrow_mut().overflowed_10_lines = overflowed;
 
-        // Footer action bar (right-aligned: [删除] <--18pt gap--> [历史] [展开/收起] [拷贝])
+        // Footer action bar (right-aligned with uniform spacing: [删除] [历史] [展开/收起] [拷贝])
         let footer_y = body_y + body_h + CARD_BODY_BOTTOM_GAP + 2.0;
         let right_edge = card_left + card_w - CARD_PADDING_X;
-        let btn_size = 24.0;
-        let gap = 6.0;
+        let btn_size = FOOTER_ACTION_BTN_SIZE;
+        let gap = FOOTER_ACTION_GAP;
         let mut cursor_x = right_edge;
 
         // Copy button (always rightmost)
@@ -1159,8 +1172,8 @@ impl CardCellView {
             ));
         }
 
-        // Delete button separated by an 18pt anti-misclick gap
-        cursor_x -= 18.0 + btn_size;
+        // Delete button (same uniform spacing as all other footer icons)
+        cursor_x -= gap + btn_size;
         iv.delete_btn.setFrame(NSRect::new(
             NSPoint::new(cursor_x, footer_y),
             NSSize::new(btn_size, btn_size),
@@ -1168,6 +1181,22 @@ impl CardCellView {
 
         let total_height = CARD_CHROME_HEIGHT + body_h;
         (total_height, overflowed)
+    }
+
+    pub fn visible_footer_button_frames(&self) -> Vec<NSRect> {
+        let iv = self.ivars();
+        let mut frames = Vec::with_capacity(4);
+        for btn in [
+            &iv.delete_btn,
+            &iv.footer_history_btn,
+            &iv.expand_btn,
+            &iv.copy_btn,
+        ] {
+            if !btn.isHidden() {
+                frames.push(btn.frame());
+            }
+        }
+        frames
     }
 
     pub fn flash_copied_icon(&self) {
@@ -1200,13 +1229,19 @@ impl CardCellView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fonts::DEFAULT_FONT_SIZE;
 
     #[test]
     fn test_textkit_10_visual_line_width_reflow() {
         let palette = crate::core::theme::resolve_theme(Some("Catppuccin Mocha"), true);
         let long_para = "Rust macOS 原生无限记事本动态折行测试 ".repeat(22);
         let md = crate::core::markdown::render_markdown(&long_para);
-        let attr = crate::macos::style::build_markdown_attributed_string(&md, "", &palette);
+        let attr = crate::macos::style::build_markdown_attributed_string(
+            &md,
+            "",
+            &palette,
+            DEFAULT_FONT_SIZE,
+        );
 
         let narrow_collapsed = measure_attributed_text(&attr, 240.0, 10);
         let narrow_full = measure_attributed_text(&attr, 240.0, 0);

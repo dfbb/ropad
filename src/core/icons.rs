@@ -5,8 +5,6 @@ use std::path::Path;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use crate::core::theme::Rgb;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PixelIcon {
     Expand,
@@ -16,166 +14,183 @@ pub enum PixelIcon {
     History,
     Delete,
     Search,
-    Theme,
+    Settings,
 }
 
 pub const ICON_SIZE: usize = 16;
 
-// 16x16 Japanese Dot-Art icon sprites:
-// ' ' = transparent (alpha 0)
-// '#' = outline
-// '@' = primary
-// '*' = accent
+// 16x16 Full-Color 16-bit JRPG Item Sprite Grids
+// Palette tokens:
+// '.' / ' ' = transparent
+// '#' = deep royal ink outline (#181425)
+// 'W' = specular white (#fffdf5)
+// 'P' = parchment light (#fff5dc), 'p' = parchment mid (#ead6b0), 'q' = parchment shadow (#bfa378)
+// 'Y' = bright gold (#ffe878),     'y' = brass gold (#f2b632),    'o' = bronze shadow (#b56c1b)
+// 'S' = mithril light (#e2eafc),   's' = steel mid (#94a3b8),     'd' = dark iron (#475569)
+// 'L' = wood light (#d08752),      'l' = mahogany (#9c5227),      'm' = dark wood (#5e2c14)
+// 'C' = ice cyan (#aef6ff),        'c' = sky magic (#4cc9f0),     'b' = sapphire (#2563eb)
+// 'G' = mint glow (#b7ff9e),       'g' = emerald (#34d399),       'e' = forest shadow (#059669)
+// 'R' = rose highlight (#ff9ebb),  'r' = crimson ruby (#ef4444),  'k' = deep ruby (#991b1b)
+// 'V' = lilac glow (#e9d5ff),      'v' = amethyst (#a855f7)
+
+// JRPG Unfurling Magic Scroll with Sapphire Down-Chevron
 const ICON_EXPAND: [&str; ICON_SIZE] = [
-    "   ##########   ",
-    "  #@@@@@@@@@@#  ",
-    "  #@@******@@#  ",
-    "   ##########   ",
-    "                ",
-    "  ####    ####  ",
-    " #@@@@#  #@@@@# ",
-    "  #@@@@##@@@@#  ",
-    "   #@@@@@@@@#   ",
-    "    #@@**@@#    ",
-    "     #@@@@#     ",
-    "      #@@#      ",
-    "       ##       ",
-    "    ########    ",
-    "     #****#     ",
-    "      ####      ",
+    ".##.########.##.",
+    "#Rr#YYYYYYYY#rR#",
+    "#rk#yyyyyyyy#kr#",
+    ".###PPPPPPPP###.",
+    "..#PPPPPPPPPP#..",
+    "..#Pp##..##pP#..",
+    "..#P#WC##Cc#P#..",
+    "..#p#CcCCcb#q#..",
+    "..#p.#cccb#.q#..",
+    "..#pp.#cb#.pq#..",
+    "..#ppp.##.ppq#..",
+    "..#ppqqqqqqqq#..",
+    ".##############.",
+    "#R#YYyyyyyyoo#r#",
+    ".#.##########.#.",
+    "................",
 ];
 
+// JRPG Rolling-Up Magic Scroll with Emerald Up-Chevron
 const ICON_COLLAPSE: [&str; ICON_SIZE] = [
-    "      ####      ",
-    "     #****#     ",
-    "    ########    ",
-    "       ##       ",
-    "      #@@#      ",
-    "     #@@@@#     ",
-    "    #@@**@@#    ",
-    "   #@@@@@@@@#   ",
-    "  #@@@@##@@@@#  ",
-    " #@@@@#  #@@@@# ",
-    "  ####    ####  ",
-    "                ",
-    "   ##########   ",
-    "  #@@******@@#  ",
-    "  #@@@@@@@@@@#  ",
-    "   ##########   ",
+    ".##.########.##.",
+    "#Rr#YYYYYYYY#rR#",
+    "#rk#yyyyyyyy#kr#",
+    ".###PPPPPPPP###.",
+    "..#PPPp##pPPP#..",
+    "..#PPp#WG#pPP#..",
+    "..#Pp#WGgg#pP#..",
+    "..#P#GGggge#q#..",
+    "..#p#Gg##ge#q#..",
+    "..#pp##..##pq#..",
+    "..#ppqqqqqqqq#..",
+    ".##############.",
+    "#R#YYyyyyyyoo#r#",
+    ".#.##########.#.",
+    "................",
+    "................",
 ];
 
+// JRPG Twin Spell Pages / Grimoire Sheets
 const ICON_COPY: [&str; ICON_SIZE] = [
-    "     #########  ",
-    "    #@@@@@@@@@# ",
-    "    #@       @# ",
-    "    #@  **** @# ",
-    "  ########   @# ",
-    " #@@@@@@@@#  @# ",
-    " #@      @#  @# ",
-    " #@ **** @#  @# ",
-    " #@      @#  @# ",
-    " #@ @@@@ @#  @# ",
-    " #@      @#  @# ",
-    " #@ @@@  @# @@# ",
-    " #@      @###   ",
-    " #@@@@@@@@#     ",
-    "  ########      ",
-    "                ",
+    "....#########...",
+    "...#CCCCccccc#..",
+    "...#Cbbbbbbbc#..",
+    ".#########bbc#..",
+    "#WPPPPPPPP#bc#..",
+    "#WPrrrrrPP#bc#..",
+    "#WPPPPPPPP#bc#..",
+    "#PpbbbbbpP#bc#..",
+    "#PpppppppP#bc#..",
+    "#PpgggggpP#bb#..",
+    "#PpppppppP###...",
+    "#Ppyyyyppq#.....",
+    "#ppqqqqqqq#.....",
+    ".#########......",
+    "................",
+    "................",
 ];
 
+// JRPG Radiant Emerald Victory Check + Golden 4-Point Sparkles
 const ICON_COPIED: [&str; ICON_SIZE] = [
-    "          *     ",
-    "         ***    ",
-    "          *   # ",
-    "             #*#",
-    "            #**#",
-    "           #**@#",
-    "  #       #**@# ",
-    " #@#     #**@#  ",
-    " #@@#   #**@#   ",
-    "  #@@# #**@#    ",
-    "   #@@#**@#     ",
-    "    #****#      ",
-    "     #**#       ",
-    "      ##        ",
-    "  *             ",
-    "                ",
+    "..Y.........###.",
+    ".YWY.......#WGG#",
+    "..Y.......#WGGg#",
+    ".........#WGGge#",
+    "........#WGGge#.",
+    ".###...#WGGge#..",
+    "#WGG#.#WGGge#...",
+    "#WGGg#WGGge#....",
+    ".#gGGGGgge#..Y..",
+    "..#gGGGge#..YWY.",
+    "...#gGge#....Y..",
+    "....#ge#........",
+    ".....##.........",
+    "................",
+    "................",
+    "................",
 ];
 
+// JRPG Chrono Golden Hourglass with Amethyst & Gold Time-Sand
 const ICON_HISTORY: [&str; ICON_SIZE] = [
-    "     ######     ",
-    "   ##@@@@@@##   ",
-    "  #@@#    #@@#  ",
-    " #@@#  ##  #@@# ",
-    "#@@#   *@   #@@#",
-    "#@@@#  *@   #@@#",
-    "#@@@@# *@   #@@#",
-    " #@@#  *@@@ #@@#",
-    "  ##    ### #@@#",
-    "            #@@#",
-    "  ##       #@@# ",
-    " #@@#     #@@#  ",
-    "  #@@#####@@#   ",
-    "   ##@@@@@##    ",
-    "     #####      ",
-    "                ",
+    "..############..",
+    ".#YYyyyyyyyyoo#.",
+    "..############..",
+    "...#WCcccccb#...",
+    "...#WCVvvvcb#...",
+    "....#CVYYYb#....",
+    ".....#vYYv#.....",
+    "......#YY#......",
+    "......#Yy#......",
+    ".....#WCcY#.....",
+    "....#WCcYYc#....",
+    "...#WCvYYYYb#...",
+    "...#vvvvYYYY#...",
+    "..############..",
+    ".#YYyyyyyyyyoo#.",
+    "..############..",
 ];
 
+// JRPG Crimson-Enamel & Gold Discard Urn / Bin with Mithril Flutes
 const ICON_DELETE: [&str; ICON_SIZE] = [
-    "     ######     ",
-    "    #@@@@@@#    ",
-    "  ############  ",
-    " #@@@@@@@@@@@@# ",
-    "  ############  ",
-    "   #@#    #@#   ",
-    "   #@# ** #@#   ",
-    "   #@# @@ #@#   ",
-    "   #@# ** #@#   ",
-    "   #@# @@ #@#   ",
-    "   #@# ** #@#   ",
-    "   #@# @@ #@#   ",
-    "   #@#    #@#   ",
-    "   #@@@@@@@@#   ",
-    "    ########    ",
-    "                ",
+    ".....######.....",
+    "....#YYyyoo#....",
+    "..############..",
+    ".#RRRrrrrrrrkk#.",
+    "..############..",
+    "..#Rrrrrrrrrk#..",
+    "..#Rr#S#r#s#k#..",
+    "..#Rr#S#r#s#k#..",
+    "..#Rr#S#r#s#k#..",
+    "..#Rr#s#r#d#k#..",
+    "..#Rr#s#r#d#k#..",
+    "..#Rr#s#k#d#k#..",
+    "..#rr###k###k#..",
+    "...#rrrkkkkk#...",
+    "....########....",
+    "................",
 ];
 
+// JRPG Appraisal Magnifying Lens (Gold Rim + Sapphire Crystal + Mahogany Handle)
 const ICON_SEARCH: [&str; ICON_SIZE] = [
-    "    ######      ",
-    "  ##@@@@@@##    ",
-    " #@@#    #@@#   ",
-    " #@#  **  #@#   ",
-    "#@#  *     #@#  ",
-    "#@#        #@#  ",
-    "#@#        #@#  ",
-    " #@#      #@#   ",
-    " #@@#    #@@#   ",
-    "  ##@@@@@@##    ",
-    "    #####@@#    ",
-    "         #@@#   ",
-    "          #@@#  ",
-    "           #@@# ",
-    "            ##  ",
-    "                ",
+    "...######.......",
+    "..#YYYyyy##.....",
+    ".#YY####yyo#....",
+    "#YY#WCCC#yo#....",
+    "#Y#WCCccc#o#....",
+    "#Y#CCcccb#o#....",
+    "#y#ccbbbb#o#....",
+    ".#y#bbbb#oo#....",
+    ".#yo####oo#.....",
+    "..##oooo###.....",
+    "....#####YY#....",
+    ".........#LL#...",
+    "..........#Ll#..",
+    "...........#lm#.",
+    "............###.",
+    "................",
 ];
 
-const ICON_THEME: [&str; ICON_SIZE] = [
-    "     ######     ",
-    "   ##@@@@@@##   ",
-    "  #@@#    #@@#  ",
-    " #@@#  **  #@@# ",
-    " #@# **  ** #@# ",
-    "#@#  **  **  #@#",
-    "#@#          #@#",
-    "#@# **    ## #@#",
-    "#@# **   #  #@# ",
-    " #@#     #  #@# ",
-    " #@@#     ##@#  ",
-    "  #@@#   #@@#   ",
-    "   ##@@@@@##    ",
-    "     #####      ",
-    "                ",
-    "                ",
+// JRPG Dwarven Gold & Mithril 8-Tooth Gear with Sapphire Core
+const ICON_SETTINGS: [&str; ICON_SIZE] = [
+    "......####......",
+    "..##.#YYYY#.##..",
+    ".#YY##yyyy##yy#.",
+    ".#YYyySSSSyyyo#.",
+    "..#yyS####Syo#..",
+    "###yS#WCCC#so###",
+    "#YYyS#WCcb#sooo#",
+    "#YYyS#Ccbb#sooo#",
+    "#yyys#cbbb#dsoo#",
+    "###ys######do###",
+    "..#yysdddddoo#..",
+    ".#yyoossssoooo#.",
+    ".#yo##oooo##oo#.",
+    "..##.#oooo#.##..",
+    "......####......",
+    "................",
 ];
 
 fn icon_grid(icon: PixelIcon) -> &'static [&'static str; ICON_SIZE] {
@@ -187,31 +202,56 @@ fn icon_grid(icon: PixelIcon) -> &'static [&'static str; ICON_SIZE] {
         PixelIcon::History => &ICON_HISTORY,
         PixelIcon::Delete => &ICON_DELETE,
         PixelIcon::Search => &ICON_SEARCH,
-        PixelIcon::Theme => &ICON_THEME,
+        PixelIcon::Settings => &ICON_SETTINGS,
     }
 }
 
-pub fn rasterize_icon_rgba(
-    icon: PixelIcon,
-    primary: Rgb,
-    outline: Rgb,
-    accent: Rgb,
-) -> [u8; 16 * 16 * 4] {
+fn jrpg_palette_rgb(token: u8) -> Option<[u8; 3]> {
+    match token {
+        b'#' => Some([0x18, 0x14, 0x25]),
+        b'W' => Some([0xff, 0xfd, 0xf5]),
+        b'P' => Some([0xff, 0xf5, 0xdc]),
+        b'p' => Some([0xea, 0xd6, 0xb0]),
+        b'q' => Some([0xbf, 0xa3, 0x78]),
+        b'Y' => Some([0xff, 0xe8, 0x78]),
+        b'y' => Some([0xf2, 0xb6, 0x32]),
+        b'o' => Some([0xb5, 0x6c, 0x1b]),
+        b'S' => Some([0xe2, 0xea, 0xfc]),
+        b's' => Some([0x94, 0xa3, 0xb8]),
+        b'd' => Some([0x47, 0x55, 0x69]),
+        b'L' => Some([0xd0, 0x87, 0x52]),
+        b'l' => Some([0x9c, 0x52, 0x27]),
+        b'm' => Some([0x5e, 0x2c, 0x14]),
+        b'C' => Some([0xae, 0xf6, 0xff]),
+        b'c' => Some([0x4c, 0xc9, 0xf0]),
+        b'b' => Some([0x25, 0x63, 0xeb]),
+        b'G' => Some([0xb7, 0xff, 0x9e]),
+        b'g' => Some([0x34, 0xd3, 0x99]),
+        b'e' => Some([0x05, 0x96, 0x69]),
+        b'R' => Some([0xff, 0x9e, 0xbb]),
+        b'r' => Some([0xef, 0x44, 0x44]),
+        b'k' => Some([0x99, 0x1b, 0x1b]),
+        b'V' => Some([0xe9, 0xd5, 0xff]),
+        b'v' => Some([0xa8, 0x55, 0xf7]),
+        _ => None,
+    }
+}
+
+pub fn rasterize_icon_rgba(icon: PixelIcon, hover: bool) -> [u8; 16 * 16 * 4] {
     let mut out = [0u8; ICON_SIZE * ICON_SIZE * 4];
     let grid = icon_grid(icon);
     for (y, row) in grid.iter().enumerate() {
         for (x, byte) in row.bytes().take(ICON_SIZE).enumerate() {
-            let color = match byte {
-                b'#' => Some(outline),
-                b'@' => Some(primary),
-                b'*' => Some(accent),
-                _ => None,
-            };
-            if let Some(c) = color {
+            if let Some(mut rgb) = jrpg_palette_rgb(byte) {
+                if hover && byte != b'#' {
+                    rgb[0] = rgb[0].saturating_add(28);
+                    rgb[1] = rgb[1].saturating_add(28);
+                    rgb[2] = rgb[2].saturating_add(28);
+                }
                 let idx = (y * ICON_SIZE + x) * 4;
-                out[idx] = c.r;
-                out[idx + 1] = c.g;
-                out[idx + 2] = c.b;
+                out[idx] = rgb[0];
+                out[idx + 1] = rgb[1];
+                out[idx + 2] = rgb[2];
                 out[idx + 3] = 255;
             }
         }
@@ -219,34 +259,36 @@ pub fn rasterize_icon_rgba(
     out
 }
 
-// 32x32 Japanese pixel-art notepad master app icon:
+// 32x32 Full-Color JRPG Chronicle Grimoire / Adventure Notepad Master App Icon:
 // '.' = transparent
-// 'b' = dark indigo tile bg (#1e1e2e)
-// 'e' = tile border/shadow (#313244)
-// 'o' = ink outline (#181825)
-// 'p' = cream paper (#f5f0e1)
-// 's' = paper shadow (#dfd6be)
-// 'r' = spiral ring steel (#89b4fa)
-// 'h' = heading/accent line (#cba6f7)
-// 't' = text line (#585b70)
-// 'k' = red bookmark ribbon (#f38ba8)
-// 'g' = green code dot (#a6e3a1)
+// 'b' = royal indigo tile bg (#1d2038)
+// 'e' = gold-trimmed tile frame (#3b4261)
+// 'o' = deep ink outline (#141020)
+// 'y' = bright gold corner clasps & rings (#ffd866)
+// 'a' = bronze gold shadow (#c88719)
+// 'p' = warm ivory parchment (#fff5dc)
+// 's' = parchment shadow (#dfd2b2)
+// 'r' = mithril spiral rings (#9be8ff)
+// 'h' = amethyst rune heading (#c084fc)
+// 't' = slate ink text (#475569)
+// 'k' = crimson ruby ribbon (#ef4444)
+// 'g' = emerald magic gem (#34d399)
 const APP_ICON_32: [&str; 32] = [
     "......eeeeeeeeeeeeeeeeeeee......",
     "....eebbbbbbbbbbbbbbbbbbbbee....",
-    "...ebbbbbbbbbbbbbbbbbbbbbbbbe...",
-    "..ebbbbbbbbbbbbbbbbbbbbbbbbbbe..",
+    "...eyybbbbbbbbbbbbbbbbbbbbyye...",
+    "..eyabbbbbbbbbbbbbbbbbbbbbbayy..",
     ".ebbbbbbooobbooobbooobbooobbbbe.",
     ".ebbbbbborobborobborobborobbbbe.",
     "ebbbboooooroooorooooroooorooobbe",
-    "ebbboooooooooooooooooooooooooobe",
-    "ebbbooppppppppppppppppppppkkoobe",
-    "ebbbooppppppppppppppppppppkkoobe",
-    "ebbboopppphhhhhhhhhhhpppppkkoobe",
-    "ebbbooppppppppppppppppppppkkoobe",
-    "ebbboopppptttttttttttttpppkkoobe",
-    "ebbbooppppppppppppppppppppkkoobe",
-    "ebbbooppppgttttttttttppppppkoobe",
+    "ebbbooyyooooooooooooooooooyyoobe",
+    "ebbbooyppppppppppppppppppkkkoobe",
+    "ebbboopppppppppppppppppppkkkoobe",
+    "ebbboopppphhhhhhhhhhhppppkkkoobe",
+    "ebbboopppppppppppppppppppkkkoobe",
+    "ebbboopppptttttttttttttppkkkoobe",
+    "ebbboopppppppppppppppppppkkkoobe",
+    "ebbbooppppgttttttttttppppkokoobe",
     "ebbboopppppppppppppppppppppppobe",
     "ebbboopppptttttttttttttttppppobe",
     "ebbboopppppppppppppppppppppppobe",
@@ -255,29 +297,31 @@ const APP_ICON_32: [&str; 32] = [
     "ebbboopppptttttttttttttpppppsobe",
     "ebbboopppppppppppppppppppppssobe",
     "ebbbooppppgttttttttpppppppsssobe",
-    "ebbboopppppppppppppppppppssssobe",
-    "ebbboosssssssssssssssssssssssobe",
+    "ebbbooyppppppppppppppppppsssyobe",
+    "ebbbooyyssssssssssssssssssyyoobe",
     "ebbboooooooooooooooooooooooooobe",
-    ".ebbbbbbbbbbbbbbbbbbbbbbbbbbbbe.",
-    ".ebbbbbbbbbbbbbbbbbbbbbbbbbbbbe.",
-    "..ebbbbbbbbbbbbbbbbbbbbbbbbbbe..",
-    "...ebbbbbbbbbbbbbbbbbbbbbbbbe...",
+    ".ebbbbbbbbbbbbbbyybbbbbbbbbbbbe.",
+    ".ebbbbbbbbbbbbbbyabbbbbbbbbbbbe.",
+    "..eyabbbbbbbbbbbbbbbbbbbbbbayy..",
+    "...eyybbbbbbbbbbbbbbbbbbbbyye...",
     "....eebbbbbbbbbbbbbbbbbbbbee....",
     "......eeeeeeeeeeeeeeeeeeee......",
 ];
 
 fn app_icon_pixel(ch: u8) -> [u8; 4] {
     match ch {
-        b'b' => [0x1e, 0x1e, 0x2e, 255],
-        b'e' => [0x31, 0x32, 0x44, 255],
-        b'o' => [0x18, 0x18, 0x25, 255],
-        b'p' => [0xf5, 0xf0, 0xe1, 255],
-        b's' => [0xdf, 0xd6, 0xbe, 255],
-        b'r' => [0x89, 0xb4, 0xfa, 255],
-        b'h' => [0xcb, 0xa6, 0xf7, 255],
-        b't' => [0x58, 0x5b, 0x70, 255],
-        b'k' => [0xf3, 0x8b, 0xa8, 255],
-        b'g' => [0xa6, 0xe3, 0xa1, 255],
+        b'b' => [0x1d, 0x20, 0x38, 255],
+        b'e' => [0x3b, 0x42, 0x61, 255],
+        b'o' => [0x14, 0x10, 0x20, 255],
+        b'y' => [0xff, 0xd8, 0x66, 255],
+        b'a' => [0xc8, 0x87, 0x19, 255],
+        b'p' => [0xff, 0xf5, 0xdc, 255],
+        b's' => [0xdf, 0xd2, 0xb2, 255],
+        b'r' => [0x9b, 0xe8, 0xff, 255],
+        b'h' => [0xc0, 0x84, 0xfc, 255],
+        b't' => [0x47, 0x55, 0x69, 255],
+        b'k' => [0xef, 0x44, 0x44, 255],
+        b'g' => [0x34, 0xd3, 0x99, 255],
         _ => [0, 0, 0, 0],
     }
 }
@@ -353,10 +397,12 @@ fn crc32_ieee(kind: &[u8; 4], data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
-    fn test_all_16x16_pixel_icons_distinct_and_crisp_alpha() {
+    fn test_all_16x16_jrpg_pixel_icons_multicolor_distinct_and_crisp_alpha() {
         let all = [
             PixelIcon::Expand,
             PixelIcon::Collapse,
@@ -365,14 +411,15 @@ mod tests {
             PixelIcon::History,
             PixelIcon::Delete,
             PixelIcon::Search,
-            PixelIcon::Theme,
+            PixelIcon::Settings,
         ];
         for icon in all {
             for (y, row) in icon_grid(icon).iter().enumerate() {
                 assert_eq!(row.len(), ICON_SIZE, "{icon:?} row {y} length must be 16");
                 assert!(
-                    row.bytes().all(|b| matches!(b, b' ' | b'#' | b'@' | b'*')),
-                    "{icon:?} row {y} contains invalid pixel token"
+                    row.bytes()
+                        .all(|b| b == b'.' || b == b' ' || jrpg_palette_rgb(b).is_some()),
+                    "{icon:?} row {y} contains unknown JRPG palette token"
                 );
             }
         }
@@ -380,19 +427,31 @@ mod tests {
             assert_eq!(row.len(), 32, "APP_ICON_32 row {y} length must be 32");
         }
 
-        let fg = Rgb::from_hex(0xcdd6f4);
-        let out = Rgb::from_hex(0x313244);
-        let acc = Rgb::from_hex(0x89b4fa);
         let mut rendered = Vec::new();
         for icon in all {
-            let buf = rasterize_icon_rgba(icon, fg, out, acc);
-            assert!(buf.chunks_exact(4).all(|px| px[3] == 0 || px[3] == 255));
-            let opaque = buf.chunks_exact(4).filter(|px| px[3] == 255).count();
+            let normal = rasterize_icon_rgba(icon, false);
+            let hovered = rasterize_icon_rgba(icon, true);
+            assert_ne!(normal, hovered, "{icon:?} hover state must brighten sprite");
+            assert!(normal.chunks_exact(4).all(|px| px[3] == 0 || px[3] == 255));
+
+            let mut opaque = 0usize;
+            let mut unique_colors: HashSet<[u8; 3]> = HashSet::new();
+            for px in normal.chunks_exact(4) {
+                if px[3] == 255 {
+                    opaque += 1;
+                    unique_colors.insert([px[0], px[1], px[2]]);
+                }
+            }
             assert!(
-                (20..=220).contains(&opaque),
+                (40..=230).contains(&opaque),
                 "{icon:?} opaque pixel count={opaque}"
             );
-            rendered.push(buf);
+            assert!(
+                unique_colors.len() >= 5,
+                "{icon:?} must be multi-color JRPG pixel art (>=5 colors), got {}",
+                unique_colors.len()
+            );
+            rendered.push(normal);
         }
         for i in 0..rendered.len() {
             for j in (i + 1)..rendered.len() {
@@ -413,16 +472,24 @@ mod tests {
 
             assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
-            // Walk and verify IHDR -> IDAT -> IEND chunks and CRC32 checksums
             let mut cursor = 8usize;
             let mut chunks = Vec::new();
             while cursor < bytes.len() {
-                let len = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                let len =
+                    u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
                 let kind: [u8; 4] = bytes[cursor + 4..cursor + 8].try_into().unwrap();
                 let data = &bytes[cursor + 8..cursor + 8 + len];
-                let stored_crc =
-                    u32::from_be_bytes(bytes[cursor + 8 + len..cursor + 12 + len].try_into().unwrap());
-                assert_eq!(stored_crc, crc32_ieee(&kind, data), "CRC mismatch on {:?}", kind);
+                let stored_crc = u32::from_be_bytes(
+                    bytes[cursor + 8 + len..cursor + 12 + len]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    stored_crc,
+                    crc32_ieee(&kind, data),
+                    "CRC mismatch on {:?}",
+                    kind
+                );
                 if &kind == b"IHDR" {
                     assert_eq!(len, 13);
                     assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()), size);

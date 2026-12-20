@@ -9,8 +9,8 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAutoresizingMaskOptions, NSBorderType,
-    NSEvent, NSFont, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSTextAlignment,
-    NSTextField, NSView, NSViewBoundsDidChangeNotification,
+    NSEvent, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSTextAlignment, NSTextField,
+    NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
@@ -22,20 +22,25 @@ use crate::core::db::{CardMeta, CardVersion, PREVIEW_HEAD_CHARS, RopadDb};
 use crate::core::fenwick::{
     FenwickTree, LruCache, estimate_collapsed_height, needs_full_content_for_collapsed_preview,
 };
+use crate::core::fonts::{clamp_font_size, format_copy_tip, parse_saved_font_size};
 use crate::core::markdown::{RenderedMarkdown, render_markdown};
 use crate::core::theme::ThemePalette;
 use crate::macos::card_view::{
     CARD_CHROME_HEIGHT, CardActionCallbacks, CardCellView, CardUiState, EditorCallbacks,
     SharedCardEditor, card_content_width,
 };
-use crate::macos::style::{build_markdown_attributed_string, ns_color};
+use crate::macos::style::{build_markdown_attributed_string, default_regular_font, ns_color};
 
 const TOP_PADDING: f64 = 12.0;
-const BOTTOM_PADDING: f64 = 16.0;
+const BOTTOM_PADDING: f64 = 52.0;
 const OVERSCAN_PX: f64 = 320.0;
-const AVG_CHAR_WIDTH: f64 = 8.5;
-const EST_LINE_HEIGHT: f64 = 20.0;
 const CACHE_CAPACITY: usize = 256;
+
+fn estimated_metrics_for_font(font_size: f64) -> (f64, f64) {
+    let avg_char_w = (font_size * 0.62).max(5.0);
+    let est_line_h = (font_size * 1.45).ceil().max(15.0);
+    (avg_char_w, est_line_h)
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -201,6 +206,7 @@ struct FeedState {
     db: RopadDb,
     backup_worker: Option<BackupWorker>,
     palette: ThemePalette,
+    font_size: f64,
     search_query: String,
     all_metas: Vec<CardMeta>,
     visible_metas: Vec<CardMeta>,
@@ -213,6 +219,7 @@ struct FeedState {
     active_card: Option<(i64, CardUiState)>,
     last_width: f64,
     chrome_callback: Option<Rc<dyn Fn(usize, bool)>>,
+    copy_tip_callback: Option<Rc<dyn Fn(usize, String)>>,
 }
 
 pub struct FeedController {
@@ -245,6 +252,9 @@ impl FeedController {
         palette: ThemePalette,
         frame: NSRect,
     ) -> Rc<Self> {
+        let initial_font_size =
+            parse_saved_font_size(db.get_setting("font_size").ok().flatten().as_deref());
+
         let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), frame);
         scroll_view.setHasVerticalScroller(true);
         scroll_view.setHasHorizontalScroller(false);
@@ -269,7 +279,7 @@ impl FeedController {
             &NSString::from_str("按 ⌘V 粘贴文字，自动新增卡片"),
             mtm,
         );
-        empty_label.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+        empty_label.setFont(Some(&default_regular_font(initial_font_size)));
         empty_label.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
         empty_label.setAlignment(NSTextAlignment::Center);
         empty_label.setDrawsBackground(false);
@@ -298,6 +308,7 @@ impl FeedController {
                 db,
                 backup_worker,
                 palette,
+                font_size: initial_font_size,
                 search_query: String::new(),
                 all_metas: Vec::new(),
                 visible_metas: Vec::new(),
@@ -310,6 +321,7 @@ impl FeedController {
                 active_card: None,
                 last_width: initial_w,
                 chrome_callback: None,
+                copy_tip_callback: None,
             }),
         });
 
@@ -339,6 +351,7 @@ impl FeedController {
                     }
                 }),
             },
+            initial_font_size,
         ));
         *ctrl.editor.borrow_mut() = Some(editor);
 
@@ -367,6 +380,18 @@ impl FeedController {
 
     pub fn set_chrome_callback(&self, cb: Box<dyn Fn(usize, bool)>) {
         self.state.borrow_mut().chrome_callback = Some(Rc::from(cb));
+    }
+
+    pub fn set_copy_tip_callback(&self, cb: Box<dyn Fn(usize, String)>) {
+        self.state.borrow_mut().copy_tip_callback = Some(Rc::from(cb));
+    }
+
+    pub fn font_size(&self) -> f64 {
+        self.state.borrow().font_size
+    }
+
+    pub fn mounted_cell_for_card(&self, card_id: i64) -> Option<Retained<CardCellView>> {
+        self.state.borrow().mounted_cells.get(&card_id).cloned()
     }
 
     fn notify_chrome(&self, count: usize, clear_search: bool) {
@@ -418,6 +443,7 @@ impl FeedController {
     fn rebuild_indices_and_fenwick(st: &mut FeedState, feed_width: f64) {
         st.id_to_index.clear();
         let content_w = card_content_width(feed_width);
+        let (avg_char_w, est_line_h) = estimated_metrics_for_font(st.font_size);
         let mut heights = Vec::with_capacity(st.visible_metas.len());
         for (i, meta) in st.visible_metas.iter().enumerate() {
             st.id_to_index.insert(meta.id, i);
@@ -425,8 +451,8 @@ impl FeedController {
                 meta.char_count,
                 meta.newline_count,
                 content_w,
-                AVG_CHAR_WIDTH,
-                EST_LINE_HEIGHT,
+                avg_char_w,
+                est_line_h,
                 CARD_CHROME_HEIGHT,
             ));
         }
@@ -793,7 +819,7 @@ impl FeedController {
 
             let editor = self.editor();
             for idx in indices_to_process {
-                let (meta, ui_state, palette, query) = {
+                let (meta, ui_state, palette, font_size, query) = {
                     let st = self.state.borrow();
                     let Some(meta) = st.visible_metas.get(idx).cloned() else {
                         continue;
@@ -802,7 +828,13 @@ impl FeedController {
                         Some((aid, s)) if aid == meta.id => s,
                         _ => CardUiState::CollapsedView,
                     };
-                    (meta, ui_state, st.palette, st.search_query.clone())
+                    (
+                        meta,
+                        ui_state,
+                        st.palette,
+                        st.font_size,
+                        st.search_query.clone(),
+                    )
                 };
 
                 let (cell, newly_mounted) = self.acquire_cell(meta.id);
@@ -830,8 +862,12 @@ impl FeedController {
                                 st.rendered_cache.insert(meta.id, r)
                             }
                         };
-                        let attr =
-                            build_markdown_attributed_string(&rendered_arc, &query, &palette);
+                        let attr = build_markdown_attributed_string(
+                            &rendered_arc,
+                            &query,
+                            &palette,
+                            font_size,
+                        );
                         cell.bind(&meta, CardUiState::CollapsedView, Some(&attr), palette);
                         let (mut measured_h, overflowed) = cell.layout_for_width(feed_width, None);
 
@@ -847,8 +883,12 @@ impl FeedController {
                                 .load_full_content(meta.id)
                                 .unwrap_or_default();
                             let rendered_full = render_markdown(&full);
-                            let attr_full =
-                                build_markdown_attributed_string(&rendered_full, &query, &palette);
+                            let attr_full = build_markdown_attributed_string(
+                                &rendered_full,
+                                &query,
+                                &palette,
+                                font_size,
+                            );
                             {
                                 let mut st = self.state.borrow_mut();
                                 st.preview_cache.insert(meta.id, full);
@@ -872,8 +912,12 @@ impl FeedController {
                             .load_full_content(meta.id)
                             .unwrap_or_default();
                         let rendered_full = render_markdown(&full);
-                        let attr =
-                            build_markdown_attributed_string(&rendered_full, &query, &palette);
+                        let attr = build_markdown_attributed_string(
+                            &rendered_full,
+                            &query,
+                            &palette,
+                            font_size,
+                        );
                         cell.bind(&meta, CardUiState::ExpandedView, Some(&attr), palette);
                         let (measured_h, _) = cell.layout_for_width(feed_width, None);
                         let mut st = self.state.borrow_mut();
@@ -1031,15 +1075,21 @@ impl FeedController {
             self.finish_edit(false);
         }
 
-        let (full_text, palette) = {
+        let (full_text, palette, font_size) = {
             let st = self.state.borrow();
             let text = st.db.load_full_content(card_id).unwrap_or_default();
-            (text, st.palette)
+            (text, st.palette, st.font_size)
         };
 
         let feed_width = self.current_feed_width();
         let editor = self.editor();
-        let _ = editor.bind(card_id, &full_text, card_content_width(feed_width), &palette);
+        let _ = editor.bind(
+            card_id,
+            &full_text,
+            card_content_width(feed_width),
+            &palette,
+            font_size,
+        );
 
         self.state.borrow_mut().active_card = Some((card_id, CardUiState::ExpandedEdit));
         self.update_visible_cells(true);
@@ -1212,7 +1262,11 @@ impl FeedController {
         }
     }
 
-    fn on_card_copy(&self, card_id: i64) {
+    pub fn copy_card(&self, card_id: i64) -> usize {
+        self.on_card_copy(card_id)
+    }
+
+    fn on_card_copy(&self, card_id: i64) -> usize {
         let active = self.state.borrow().active_card;
         let text = if active == Some((card_id, CardUiState::ExpandedEdit)) {
             self.editor().current_text()
@@ -1241,6 +1295,13 @@ impl FeedController {
         if let Some(cell) = self.state.borrow().mounted_cells.get(&card_id).cloned() {
             cell.flash_copied_icon();
         }
+
+        let (char_count, tip_text) = format_copy_tip(&text);
+        let tip_cb = self.state.borrow().copy_tip_callback.clone();
+        if let Some(cb) = tip_cb {
+            cb(char_count, tip_text);
+        }
+        char_count
     }
 
     fn list_versions_for_card(&self, card_id: i64) -> Vec<CardVersion> {
@@ -1366,12 +1427,13 @@ impl FeedController {
                 (true, st.visible_metas.len())
             } else {
                 let idx = st.visible_metas.len();
+                let (avg_char_w, est_line_h) = estimated_metrics_for_font(st.font_size);
                 let est_h = estimate_collapsed_height(
                     outcome.meta.char_count,
                     outcome.meta.newline_count,
                     card_content_width(feed_width),
-                    AVG_CHAR_WIDTH,
-                    EST_LINE_HEIGHT,
+                    avg_char_w,
+                    est_line_h,
                     CARD_CHROME_HEIGHT,
                 );
                 st.id_to_index.insert(outcome.meta.id, idx);
@@ -1457,13 +1519,79 @@ impl FeedController {
     }
 
     pub fn apply_theme(&self, palette: ThemePalette) {
-        self.state.borrow_mut().palette = palette;
+        let font_size = {
+            let mut st = self.state.borrow_mut();
+            st.palette = palette;
+            st.font_size
+        };
         self.scroll_view
             .setBackgroundColor(&ns_color(palette.window_bg, 1.0));
         self.empty_label
             .setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
-        self.editor().apply_theme(&palette);
+        self.editor().apply_style(&palette, font_size);
         self.update_visible_cells(true);
+    }
+
+    pub fn apply_font_size(&self, requested_size: f64) {
+        let new_size = clamp_font_size(requested_size);
+        let current = self.state.borrow().font_size;
+        if (new_size - current).abs() < 0.1 {
+            return;
+        }
+        self.set_setting("font_size", &format!("{}", new_size as u32));
+
+        let feed_width = self.current_feed_width();
+        let vis_rect = self.scroll_view.contentView().documentVisibleRect();
+        let anchor = {
+            let st = self.state.borrow();
+            if st.visible_metas.is_empty() {
+                None
+            } else {
+                let top_y = (vis_rect.origin.y - TOP_PADDING).max(0.0);
+                let idx = st.fenwick.index_at_y(top_y);
+                let offset = vis_rect.origin.y - (TOP_PADDING + st.fenwick.prefix_sum(idx));
+                Some((idx, offset))
+            }
+        };
+
+        let (palette, pinned_active) = {
+            let mut st = self.state.borrow_mut();
+            st.font_size = new_size;
+            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
+            let pinned = st.active_card.and_then(|(id, ui_state)| {
+                let idx = *st.id_to_index.get(&id)?;
+                let cell = st.mounted_cells.get(&id)?.clone();
+                Some((idx, ui_state, cell))
+            });
+            (st.palette, pinned)
+        };
+
+        self.empty_label
+            .setFont(Some(&default_regular_font(new_size)));
+        self.editor().apply_style(&palette, new_size);
+
+        if let Some((idx, ui_state, cell)) = pinned_active {
+            let editor_ref = if ui_state == CardUiState::ExpandedEdit {
+                Some(self.editor())
+            } else {
+                None
+            };
+            let (h, _) = cell.layout_for_width(feed_width, editor_ref.as_deref());
+            self.state.borrow_mut().fenwick.update_to(idx, h);
+        }
+
+        self.update_visible_cells(true);
+
+        if let Some((anchor_idx, anchor_offset)) = anchor {
+            let new_y = {
+                let st = self.state.borrow();
+                TOP_PADDING + st.fenwick.prefix_sum(anchor_idx) + anchor_offset
+            };
+            let _g = LayoutGuard::try_enter(&self.in_layout);
+            self.scroll_to_y(new_y);
+            drop(_g);
+            self.update_visible_cells(false);
+        }
     }
 
     pub fn shutdown(&self) {
