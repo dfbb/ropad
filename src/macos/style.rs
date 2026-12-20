@@ -18,7 +18,7 @@ use crate::core::fonts::{
     EMBEDDED_FONT_BOLD_PS, EMBEDDED_FONT_REGULAR_PS, JETBRAINS_MONO_BOLD_TTF,
     JETBRAINS_MONO_REGULAR_TTF, clamp_font_size,
 };
-use crate::core::icons::{ICON_SIZE, PixelIcon, rasterize_icon_rgba};
+use crate::core::icons::{ICON_SIZE, PixelIcon, rasterize_app_icon_rgba, rasterize_icon_rgba};
 use crate::core::markdown::{RenderedMarkdown, SpanKind, find_utf16_highlight_ranges};
 use crate::core::theme::{Rgb, ThemePalette};
 
@@ -145,6 +145,39 @@ pub fn build_pixel_ns_image(icon: PixelIcon, hover: bool) -> Retained<NSImage> {
     let img = NSImage::initWithSize(
         NSImage::alloc(),
         NSSize::new(ICON_SIZE as f64, ICON_SIZE as f64),
+    );
+    img.addRepresentation(&rep);
+    img
+}
+
+pub fn build_app_icon_ns_image() -> Retained<NSImage> {
+    const DOCK_SIZE: u32 = 256;
+    let rgba = rasterize_app_icon_rgba(DOCK_SIZE);
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            DOCK_SIZE as isize,
+            DOCK_SIZE as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            (DOCK_SIZE * 4) as isize,
+            32,
+        )
+    }
+    .expect("failed to allocate 256x256 app icon NSBitmapImageRep");
+
+    let dst_ptr = rep.bitmapData();
+    unsafe {
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst_ptr, rgba.len());
+    }
+
+    let img = NSImage::initWithSize(
+        NSImage::alloc(),
+        NSSize::new(DOCK_SIZE as f64, DOCK_SIZE as f64),
     );
     img.addRepresentation(&rep);
     img

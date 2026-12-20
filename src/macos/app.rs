@@ -29,8 +29,8 @@ use crate::core::icons::PixelIcon;
 use crate::core::theme::{ThemePalette, resolve_theme, theme_names};
 use crate::macos::feed_view::FeedController;
 use crate::macos::style::{
-    build_pixel_ns_image, default_bold_font, default_regular_font, ensure_embedded_fonts_registered,
-    ns_color,
+    build_app_icon_ns_image, build_pixel_ns_image, default_bold_font, default_regular_font,
+    ensure_embedded_fonts_registered, ns_color,
 };
 
 const TOP_BAR_HEIGHT: f64 = 44.0;
@@ -1311,6 +1311,10 @@ pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
     ensure_embedded_fonts_registered();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let dock_icon = build_app_icon_ns_image();
+    unsafe {
+        app.setApplicationIconImage(Some(&dock_icon));
+    }
 
     let system_is_dark = detect_system_dark_mode(&app);
     let db = RopadDb::open(&db_path).expect("failed to open ~/.ropad/ropad.sqlite");

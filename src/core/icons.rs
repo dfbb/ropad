@@ -259,71 +259,89 @@ pub fn rasterize_icon_rgba(icon: PixelIcon, hover: bool) -> [u8; 16 * 16 * 4] {
     out
 }
 
-// 32x32 Full-Color JRPG Chronicle Grimoire / Adventure Notepad Master App Icon:
-// '.' = transparent
-// 'b' = royal indigo tile bg (#1d2038)
-// 'e' = gold-trimmed tile frame (#3b4261)
-// 'o' = deep ink outline (#141020)
-// 'y' = bright gold corner clasps & rings (#ffd866)
-// 'a' = bronze gold shadow (#c88719)
-// 'p' = warm ivory parchment (#fff5dc)
-// 's' = parchment shadow (#dfd2b2)
-// 'r' = mithril spiral rings (#9be8ff)
-// 'h' = amethyst rune heading (#c084fc)
-// 't' = slate ink text (#475569)
-// 'k' = crimson ruby ribbon (#ef4444)
-// 'g' = emerald magic gem (#34d399)
+// 32x32 Full-Color Eye-Catching JRPG Sticky Note (便利贴) Master App Icon:
+// - Vivid sunshine-yellow sticky note front sheet with warm honey top adhesive band
+// - Ornate JRPG ruby-in-gold pushpin tack centered at top
+// - Signature 7x7 peeled-up bottom-right folded corner (右下折角) revealing shadow & cyan pad
+// - Peeking sky-cyan (left/bottom) and sakura-coral (right) sticky note layers
+// - Emerald quest diamond, ruby gem bullet, royal sapphire lines & golden 4-point star sparkle
 const APP_ICON_32: [&str; 32] = [
-    "......eeeeeeeeeeeeeeeeeeee......",
-    "....eebbbbbbbbbbbbbbbbbbbbee....",
-    "...eyybbbbbbbbbbbbbbbbbbbbyye...",
-    "..eyabbbbbbbbbbbbbbbbbbbbbbayy..",
-    ".ebbbbbbooobbooobbooobbooobbbbe.",
-    ".ebbbbbborobborobborobborobbbbe.",
-    "ebbbboooooroooorooooroooorooobbe",
-    "ebbbooyyooooooooooooooooooyyoobe",
-    "ebbbooyppppppppppppppppppkkkoobe",
-    "ebbboopppppppppppppppppppkkkoobe",
-    "ebbboopppphhhhhhhhhhhppppkkkoobe",
-    "ebbboopppppppppppppppppppkkkoobe",
-    "ebbboopppptttttttttttttppkkkoobe",
-    "ebbboopppppppppppppppppppkkkoobe",
-    "ebbbooppppgttttttttttppppkokoobe",
-    "ebbboopppppppppppppppppppppppobe",
-    "ebbboopppptttttttttttttttppppobe",
-    "ebbboopppppppppppppppppppppppobe",
-    "ebbboopppphhhhhhhppppppppppppobe",
-    "ebbboopppppppppppppppppppppppobe",
-    "ebbboopppptttttttttttttpppppsobe",
-    "ebbboopppppppppppppppppppppssobe",
-    "ebbbooppppgttttttttpppppppsssobe",
-    "ebbbooyppppppppppppppppppsssyobe",
-    "ebbbooyyssssssssssssssssssyyoobe",
-    "ebbboooooooooooooooooooooooooobe",
-    ".ebbbbbbbbbbbbbbyybbbbbbbbbbbbe.",
-    ".ebbbbbbbbbbbbbbyabbbbbbbbbbbbe.",
-    "..eyabbbbbbbbbbbbbbbbbbbbbbayy..",
-    "...eyybbbbbbbbbbbbbbbbbbbbyye...",
-    "....eebbbbbbbbbbbbbbbbbbbbee....",
-    "......eeeeeeeeeeeeeeeeeeee......",
+    "..............#####.............",
+    "............##GGGGG##...........",
+    "...........#GG#####mm#..........",
+    "...........#G#WRRrr#m#..........",
+    "....########G#WRrrr#m########...",
+    "....#HHHHHH#G#rrrrk#m#HHHHHH###.",
+    ".####HHHHHHH#G#####m#HHHHHHH#Pp#",
+    ".#Cc#hhhhhhhh##mmm##hhhhhhhh#Pp#",
+    ".#Cc#hhhhhhhhhh###hhhhhhhhhh#Pp#",
+    ".#Cc#YYYYYYYYYYYooYYYYYYYYYY#Pp#",
+    ".#Cc#YYYYYYYYYYYYYYYYYYYGYYY#Pp#",
+    ".#Cc#YYeeYYYYvvvvvvvvvvGWGYY#Pp#",
+    ".#Cc#YeEEeYYYvvvvvvvvvvvGyyy#Pp#",
+    ".#Cc#YeeeeYYYyyyyyyyyyyyyyyy#Pp#",
+    ".#Cc#YYeeYYYYyyyyyyyyyyyyyyy#Pp#",
+    ".#Cc#YYYYyyyyyyyyyyyyyyyyyyy#pp#",
+    ".#Cc#YYbbbbbbbbbbbbbbbbbyyyy#pp#",
+    ".#Cc#YYyyyyyyyyyyyyyyyyyyyyy#pp#",
+    ".#Cc#YYRRyyyyyyyyyyyyyyyyyya#pp#",
+    ".#Cc#YYrryybbbbbbbbbbbbbyyaa###.",
+    ".#Cc#YYyyyyyyyyyyyyyyyyaaaaa#...",
+    ".#Cc#YYbbbbbbbbbyyaaa########...",
+    ".#Cc#YYyyyyyyyyyyyaaa#WFFFf#D#..",
+    ".#Cc#Yyyyyyyyyyyaaaaa#WFff#Dc#..",
+    ".#Cc#Yyyyyyyyyaaaaaaa#Fff#Dcc#..",
+    ".#cc#yaaaaaaaaaaaaaao#Ff#Dccb#..",
+    ".#cc#aaaaaaaaaaaaaaoo#f#Dccbb#..",
+    ".#cb#oooooooooooooooo##Dccbbb#..",
+    ".#cb##################Dccbbbb#..",
+    ".#ccccccccccccccccccbbbbbbbbb#..",
+    ".#############################..",
+    "................................",
 ];
 
 fn app_icon_pixel(ch: u8) -> [u8; 4] {
     match ch {
-        b'b' => [0x1d, 0x20, 0x38, 255],
-        b'e' => [0x3b, 0x42, 0x61, 255],
-        b'o' => [0x14, 0x10, 0x20, 255],
-        b'y' => [0xff, 0xd8, 0x66, 255],
-        b'a' => [0xc8, 0x87, 0x19, 255],
-        b'p' => [0xff, 0xf5, 0xdc, 255],
-        b's' => [0xdf, 0xd2, 0xb2, 255],
-        b'r' => [0x9b, 0xe8, 0xff, 255],
-        b'h' => [0xc0, 0x84, 0xfc, 255],
-        b't' => [0x47, 0x55, 0x69, 255],
-        b'k' => [0xef, 0x44, 0x44, 255],
-        b'g' => [0x34, 0xd3, 0x99, 255],
+        b'#' => [0x18, 0x12, 0x2b, 255], // deep royal JRPG ink outline
+        b'D' => [0x2e, 0x22, 0x4a, 255], // cast shadow under peeled corner
+        b'W' => [0xff, 0xff, 0xf7, 255], // pure specular glint
+        b'R' => [0xff, 0x8f, 0xab, 255], // rose-ruby highlight
+        b'r' => [0xef, 0x23, 0x3c, 255], // vivid crimson ruby pushpin
+        b'k' => [0x9b, 0x0a, 0x26, 255], // deep ruby shadow
+        b'G' => [0xff, 0xf0, 0x8a, 255], // bright gold pin bezel & star sparkle
+        b'm' => [0xd9, 0x77, 0x06, 255], // brass-bronze pin shadow
+        b'H' => [0xff, 0xc9, 0x3c, 255], // sticky top adhesive band highlight
+        b'h' => [0xf5, 0x9e, 0x0b, 255], // sticky top adhesive band honey gold
+        b'Y' => [0xff, 0xf8, 0xa6, 255], // bright lemon sticky highlight
+        b'y' => [0xff, 0xe1, 0x4d, 255], // vivid sunshine sticky yellow
+        b'a' => [0xff, 0xc3, 0x1f, 255], // warm golden lower shading
+        b'o' => [0xe0, 0x8e, 0x0b, 255], // rich amber edge shading
+        b'F' => [0xff, 0xfd, 0xe8, 255], // peeled flap ivory highlight
+        b'f' => [0xfd, 0xe0, 0x68, 255], // peeled flap warm cream-gold
+        b'C' => [0x7d, 0xe8, 0xff, 255], // peeking sky-cyan sheet highlight
+        b'c' => [0x00, 0xb4, 0xd8, 255], // vivid azure-cyan backing sheet
+        b'b' => [0x1d, 0x4e, 0xd8, 255], // royal sapphire ink & cyan shadow
+        b'P' => [0xff, 0x75, 0x8f, 255], // peeking sakura-coral sheet highlight
+        b'p' => [0xe1, 0x1d, 0x48, 255], // rich magenta-coral sheet
+        b'E' => [0x80, 0xff, 0xdb, 255], // mint-emerald gem highlight
+        b'e' => [0x10, 0xb9, 0x81, 255], // vivid emerald quest gem
+        b'v' => [0x5b, 0x21, 0xb6, 255], // royal violet rune title ink
         _ => [0, 0, 0, 0],
     }
+}
+
+pub fn rasterize_app_icon_rgba(size: u32) -> Vec<u8> {
+    let sz = size as usize;
+    let mut out = Vec::with_capacity(sz * sz * 4);
+    for y in 0..sz {
+        let src_y = (y * 32) / sz;
+        let row = APP_ICON_32[src_y].as_bytes();
+        for x in 0..sz {
+            let src_x = (x * 32) / sz;
+            out.extend_from_slice(&app_icon_pixel(row[src_x]));
+        }
+    }
+    out
 }
 
 pub fn write_app_icon_png(path: &Path, size: u32) -> io::Result<()> {
@@ -340,16 +358,11 @@ pub fn write_app_icon_png(path: &Path, size: u32) -> io::Result<()> {
     }
 
     let sz = size as usize;
+    let rgba = rasterize_app_icon_rgba(size);
     let mut raw_scanlines = Vec::with_capacity(sz * (1 + sz * 4));
-    for y in 0..sz {
+    for row_px in rgba.chunks_exact(sz * 4) {
         raw_scanlines.push(0u8); // PNG filter type 0 (None)
-        let src_y = (y * 32) / sz;
-        let row = APP_ICON_32[src_y].as_bytes();
-        for x in 0..sz {
-            let src_x = (x * 32) / sz;
-            let px = app_icon_pixel(row[src_x]);
-            raw_scanlines.extend_from_slice(&px);
-        }
+        raw_scanlines.extend_from_slice(row_px);
     }
 
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -425,7 +438,23 @@ mod tests {
         }
         for (y, row) in APP_ICON_32.iter().enumerate() {
             assert_eq!(row.len(), 32, "APP_ICON_32 row {y} length must be 32");
+            assert!(
+                row.bytes()
+                    .all(|b| b == b'.' || app_icon_pixel(b)[3] == 255),
+                "APP_ICON_32 row {y} contains unknown palette token"
+            );
         }
+        let app_rgba = rasterize_app_icon_rgba(32);
+        let app_colors: HashSet<[u8; 3]> = app_rgba
+            .chunks_exact(4)
+            .filter(|px| px[3] == 255)
+            .map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert!(
+            app_colors.len() >= 15,
+            "JRPG sticky-note app icon must use >=15 vibrant colors, got {}",
+            app_colors.len()
+        );
 
         let mut rendered = Vec::new();
         for icon in all {
