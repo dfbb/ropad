@@ -22,15 +22,15 @@ use objc2_foundation::{
 use crate::core::backup::BackupWorker;
 use crate::core::db::RopadDb;
 use crate::core::fonts::{
-    DEFAULT_FONT_SIZE, EMBEDDED_FONT_FAMILY, FONT_SIZE_STEP, MAX_FONT_SIZE, MIN_FONT_SIZE,
-    clamp_font_size,
+    DEFAULT_FONT_SIZE, EMBEDDED_FONT_DISPLAY_LABEL, FONT_SIZE_STEP, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    clamp_font_size, parse_saved_font_family,
 };
 use crate::core::icons::PixelIcon;
 use crate::core::theme::{ThemePalette, resolve_theme, theme_names};
 use crate::macos::feed_view::FeedController;
 use crate::macos::style::{
     build_app_icon_ns_image, build_pixel_ns_image, default_bold_font, default_regular_font,
-    ensure_embedded_fonts_registered, ns_color,
+    ensure_embedded_fonts_registered, list_local_font_families, ns_color,
 };
 
 const TOP_BAR_HEIGHT: f64 = 44.0;
@@ -685,7 +685,7 @@ struct SettingsControls {
     size_plus_btn: Retained<NSButton>,
     size_reset_btn: Retained<NSButton>,
     font_label: Retained<NSTextField>,
-    font_value_label: Retained<NSTextField>,
+    font_popup: Retained<NSPopUpButton>,
 }
 
 impl SettingsControls {
@@ -699,8 +699,6 @@ impl SettingsControls {
         }
         self.size_value_label
             .setTextColor(Some(&ns_color(palette.accent, 1.0)));
-        self.font_value_label
-            .setTextColor(Some(&ns_color(palette.fg, 1.0)));
     }
 
     fn sync_font_size(&self, size: f64) {
@@ -711,6 +709,58 @@ impl SettingsControls {
         self.size_plus_btn.setEnabled(clamped < MAX_FONT_SIZE);
         self.size_reset_btn
             .setEnabled((clamped - DEFAULT_FONT_SIZE).abs() >= 0.5);
+    }
+
+    fn refresh_font_popup(&self, mtm: MainThreadMarker, current_family: &str) {
+        self.font_popup.removeAllItems();
+        let Some(menu) = self.font_popup.menu() else {
+            return;
+        };
+
+        let default_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(EMBEDDED_FONT_DISPLAY_LABEL),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        menu.addItem(&default_item);
+
+        let local_families = list_local_font_families(mtm);
+        if !local_families.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            for fam in &local_families {
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &NSString::from_str(fam),
+                        None,
+                        &NSString::from_str(""),
+                    )
+                };
+                menu.addItem(&item);
+            }
+        }
+
+        let wanted = parse_saved_font_family(Some(current_family));
+        let mut selected_index: isize = 0;
+        if !wanted.is_empty() {
+            let count = self.font_popup.numberOfItems();
+            for idx in 2..count {
+                if self
+                    .font_popup
+                    .itemTitleAtIndex(idx)
+                    .to_string()
+                    .eq_ignore_ascii_case(&wanted)
+                {
+                    selected_index = idx;
+                    break;
+                }
+            }
+        }
+        self.font_popup.selectItemAtIndex(selected_index);
+        self.font_popup.synchronizeTitleAndSelectedItem();
     }
 }
 
@@ -824,6 +874,17 @@ define_class!(
             iv.feed.apply_font_size(DEFAULT_FONT_SIZE);
             iv.settings.sync_font_size(iv.feed.font_size());
         }
+
+        #[unsafe(method(onFontFamilySelected:))]
+        fn on_font_family_selected(&self, _sender: Option<&AnyObject>) {
+            let iv = self.ivars();
+            let idx = iv.settings.font_popup.indexOfSelectedItem();
+            if idx <= 0 {
+                iv.feed.apply_font_family("");
+            } else if let Some(title) = iv.settings.font_popup.titleOfSelectedItem() {
+                iv.feed.apply_font_family(&title.to_string());
+            }
+        }
     }
 );
 
@@ -871,6 +932,9 @@ impl RopadWindowDelegate {
         }
 
         iv.settings.sync_font_size(iv.feed.font_size());
+        if let Some(mtm) = MainThreadMarker::new() {
+            iv.settings.refresh_font_popup(mtm, &iv.feed.font_family());
+        }
         let main_frame = iv.window.frame();
         let set_frame = iv.settings.window.frame();
         let target_x = (main_frame.origin.x + main_frame.size.width - set_frame.size.width - 14.0)
@@ -1151,6 +1215,7 @@ fn build_settings_controls(
     mtm: MainThreadMarker,
     palette: ThemePalette,
     initial_font_size: f64,
+    initial_font_family: &str,
 ) -> SettingsControls {
     let rect = NSRect::new(
         NSPoint::new(0.0, 0.0),
@@ -1261,17 +1326,15 @@ fn build_settings_controls(
 
     let font_label = make_static_label(
         mtm,
-        "默认字体",
+        "字体",
         12.5,
         false,
         NSRect::new(NSPoint::new(26.0, 146.0), NSSize::new(72.0, 18.0)),
     );
-    let font_value_label = make_static_label(
-        mtm,
-        &format!("{EMBEDDED_FONT_FAMILY} (Regular / Bold)"),
-        12.0,
+    let font_popup = NSPopUpButton::initWithFrame_pullsDown(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(108.0, 141.0), NSSize::new(234.0, 26.0)),
         false,
-        NSRect::new(NSPoint::new(108.0, 146.0), NSSize::new(236.0, 18.0)),
     );
 
     panel_view.addSubview(&gear_sprite);
@@ -1284,7 +1347,7 @@ fn build_settings_controls(
     panel_view.addSubview(&size_plus_btn);
     panel_view.addSubview(&size_reset_btn);
     panel_view.addSubview(&font_label);
-    panel_view.addSubview(&font_value_label);
+    panel_view.addSubview(&font_popup);
     settings_win.setContentView(Some(&panel_view));
 
     let controls = SettingsControls {
@@ -1299,10 +1362,11 @@ fn build_settings_controls(
         size_plus_btn,
         size_reset_btn,
         font_label,
-        font_value_label,
+        font_popup,
     };
     controls.apply_theme(&palette);
     controls.sync_font_size(initial_font_size);
+    controls.refresh_font_popup(mtm, initial_font_family);
     controls
 }
 
@@ -1410,7 +1474,8 @@ pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
         toast_cb.show_tip(&tip_text, root_cb.bounds());
     }));
 
-    let settings_controls = build_settings_controls(mtm, palette, feed.font_size());
+    let settings_controls =
+        build_settings_controls(mtm, palette, feed.font_size(), &feed.font_family());
 
     let search_delegate =
         SearchFieldDelegate::new(mtm, Rc::clone(&feed), search_field.clone(), window.clone());
@@ -1439,6 +1504,10 @@ pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
         iv.settings
             .theme_popup
             .setAction(Some(sel!(onThemeSelected:)));
+        iv.settings.font_popup.setTarget(Some(win_del_obj));
+        iv.settings
+            .font_popup
+            .setAction(Some(sel!(onFontFamilySelected:)));
         iv.settings.size_minus_btn.setTarget(Some(win_del_obj));
         iv.settings.size_plus_btn.setTarget(Some(win_del_obj));
         iv.settings.size_reset_btn.setTarget(Some(win_del_obj));

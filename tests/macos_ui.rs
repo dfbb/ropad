@@ -12,19 +12,22 @@ fn main() {
 
     use ropad::core::db::RopadDb;
     use ropad::core::fonts::{
-        DEFAULT_FONT_SIZE, EMBEDDED_FONT_BOLD_PS, EMBEDDED_FONT_REGULAR_PS,
+        DEFAULT_FONT_SIZE, EMBEDDED_FONT_BOLD_PS, EMBEDDED_FONT_FAMILY, EMBEDDED_FONT_REGULAR_PS,
     };
     use ropad::core::theme::resolve_theme;
     use ropad::macos::app::{CopyTipToastView, build_main_menu};
     use ropad::macos::card_view::{CardUiState, FOOTER_ACTION_GAP};
     use ropad::macos::feed_view::FeedController;
-    use ropad::macos::style::{default_bold_font, default_regular_font};
+    use ropad::macos::style::{
+        bold_font_for_family, default_bold_font, default_regular_font, list_local_font_families,
+        regular_font_for_family,
+    };
 
     let mtm = MainThreadMarker::new().expect("macos_ui must run on OS main thread");
     // Ensure NSApplication singleton is initialized for AppKit views/menus in headless tests
     let _app = NSApplication::sharedApplication(mtm);
 
-    // 0. Embedded JetBrains Mono Regular & Bold fonts must register in CoreText without system install
+    // 0. Embedded JetBrains Mono Regular & Bold fonts + local macOS font family discovery
     {
         assert_eq!(
             default_regular_font(14.0).fontName().to_string(),
@@ -33,6 +36,35 @@ fn main() {
         assert_eq!(
             default_bold_font(14.0).fontName().to_string(),
             EMBEDDED_FONT_BOLD_PS
+        );
+
+        let local_families = list_local_font_families(mtm);
+        assert!(
+            !local_families.is_empty(),
+            "macOS must expose at least one local font family"
+        );
+        assert!(
+            local_families.iter().all(|f| !f.starts_with('.')
+                && !f.eq_ignore_ascii_case(EMBEDDED_FONT_FAMILY)),
+            "local font picker list must omit hidden dot-fonts and duplicate embedded default"
+        );
+        assert!(
+            local_families.iter().any(|f| f == "Menlo"),
+            "expected standard macOS Menlo family in local font list"
+        );
+        assert_eq!(
+            regular_font_for_family("Menlo", 14.0)
+                .familyName()
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("Menlo")
+        );
+        assert_eq!(
+            bold_font_for_family("Menlo", 14.0)
+                .familyName()
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("Menlo")
         );
     }
 
@@ -134,6 +166,15 @@ fn main() {
             "increasing font size from 14pt to 20pt must increase measured feed height ({doc_h_at_20} vs {doc_h_at_14})"
         );
         feed.apply_font_size(DEFAULT_FONT_SIZE);
+
+        // Verify selecting a local macOS font persists to SQLite and switching back restores default
+        assert_eq!(feed.font_family(), "");
+        feed.apply_font_family("Menlo");
+        assert_eq!(feed.font_family(), "Menlo");
+        assert_eq!(feed.get_setting("font_family").as_deref(), Some("Menlo"));
+        feed.apply_font_family("");
+        assert_eq!(feed.font_family(), "");
+        assert_eq!(feed.get_setting("font_family").as_deref(), Some(""));
 
         // Verify clicking Copy fires bottom-right char-count tip toast with exact character count
         let toast = CopyTipToastView::new(mtm, palette);

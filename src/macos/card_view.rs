@@ -16,12 +16,12 @@ use objc2_foundation::{
 };
 
 use crate::core::db::{CardMeta, CardVersion};
-use crate::core::fonts::clamp_font_size;
+use crate::core::fonts::{clamp_font_size, parse_saved_font_family};
 use crate::core::icons::PixelIcon;
 use crate::core::theme::ThemePalette;
 use crate::macos::style::{
     build_pixel_ns_image, default_bold_font, default_regular_font, format_local_timestamp_ms,
-    ns_color,
+    ns_color, regular_font_for_family,
 };
 
 pub const CARD_OUTER_MARGIN_X: f64 = 16.0;
@@ -545,11 +545,18 @@ pub struct SharedCardEditor {
     text_view: Retained<NSTextView>,
     delegate: Retained<CardEditorDelegate>,
     font_size: Cell<f64>,
+    font_family: RefCell<String>,
 }
 
 impl SharedCardEditor {
-    pub fn new(mtm: MainThreadMarker, callbacks: EditorCallbacks, font_size: f64) -> Self {
+    pub fn new(
+        mtm: MainThreadMarker,
+        callbacks: EditorCallbacks,
+        font_size: f64,
+        font_family: &str,
+    ) -> Self {
         let initial_size = clamp_font_size(font_size);
+        let initial_family = parse_saved_font_family(Some(font_family));
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 40.0));
         let tv = NSTextView::initWithFrame(mtm.alloc(), frame);
         tv.setRichText(false);
@@ -566,7 +573,7 @@ impl SharedCardEditor {
         tv.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
         tv.setDrawsBackground(false);
         tv.setTextContainerInset(NSSize::new(0.0, 0.0));
-        tv.setFont(Some(&default_regular_font(initial_size)));
+        tv.setFont(Some(&regular_font_for_family(&initial_family, initial_size)));
 
         unsafe {
             if let Some(tc) = tv.textContainer() {
@@ -587,6 +594,7 @@ impl SharedCardEditor {
             text_view: tv,
             delegate,
             font_size: Cell::new(initial_size),
+            font_family: RefCell::new(initial_family),
         }
     }
 
@@ -601,13 +609,14 @@ impl SharedCardEditor {
         width: f64,
         palette: &ThemePalette,
         font_size: f64,
+        font_family: &str,
     ) -> f64 {
         self.delegate.cancel_draft_timer();
         let iv = self.delegate.ivars();
         iv.suppress_change.set(true);
         iv.bound_card_id.set(Some(card_id));
 
-        self.apply_style(palette, font_size);
+        self.apply_style(palette, font_size, font_family);
         let ns_text = NSString::from_str(text);
         self.text_view.setString(&ns_text);
         if let Some(um) = self.text_view.undoManager() {
@@ -636,13 +645,16 @@ impl SharedCardEditor {
         h
     }
 
-    pub fn apply_style(&self, palette: &ThemePalette, font_size: f64) {
+    pub fn apply_style(&self, palette: &ThemePalette, font_size: f64, font_family: &str) {
         let size = clamp_font_size(font_size);
+        let fam = parse_saved_font_family(Some(font_family));
         self.font_size.set(size);
+        *self.font_family.borrow_mut() = fam.clone();
         let iv = self.delegate.ivars();
         let prev_suppress = iv.suppress_change.get();
         iv.suppress_change.set(true);
-        self.text_view.setFont(Some(&default_regular_font(size)));
+        self.text_view
+            .setFont(Some(&regular_font_for_family(&fam, size)));
         self.text_view
             .setTextColor(Some(&ns_color(palette.fg, 1.0)));
         self.text_view
@@ -651,7 +663,8 @@ impl SharedCardEditor {
     }
 
     pub fn apply_theme(&self, palette: &ThemePalette) {
-        self.apply_style(palette, self.font_size.get());
+        let fam = self.font_family.borrow().clone();
+        self.apply_style(palette, self.font_size.get(), &fam);
     }
 
     pub fn current_text(&self) -> String {
@@ -1241,6 +1254,7 @@ mod tests {
             "",
             &palette,
             DEFAULT_FONT_SIZE,
+            "",
         );
 
         let narrow_collapsed = measure_attributed_text(&attr, 240.0, 10);

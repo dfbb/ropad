@@ -22,14 +22,16 @@ use crate::core::db::{CardMeta, CardVersion, PREVIEW_HEAD_CHARS, RopadDb};
 use crate::core::fenwick::{
     FenwickTree, LruCache, estimate_collapsed_height, needs_full_content_for_collapsed_preview,
 };
-use crate::core::fonts::{clamp_font_size, format_copy_tip, parse_saved_font_size};
+use crate::core::fonts::{
+    clamp_font_size, format_copy_tip, parse_saved_font_family, parse_saved_font_size,
+};
 use crate::core::markdown::{RenderedMarkdown, render_markdown};
 use crate::core::theme::ThemePalette;
 use crate::macos::card_view::{
     CARD_CHROME_HEIGHT, CardActionCallbacks, CardCellView, CardUiState, EditorCallbacks,
     SharedCardEditor, card_content_width,
 };
-use crate::macos::style::{build_markdown_attributed_string, default_regular_font, ns_color};
+use crate::macos::style::{build_markdown_attributed_string, ns_color, regular_font_for_family};
 
 const TOP_PADDING: f64 = 12.0;
 const BOTTOM_PADDING: f64 = 52.0;
@@ -207,6 +209,7 @@ struct FeedState {
     backup_worker: Option<BackupWorker>,
     palette: ThemePalette,
     font_size: f64,
+    font_family: String,
     search_query: String,
     all_metas: Vec<CardMeta>,
     visible_metas: Vec<CardMeta>,
@@ -254,6 +257,8 @@ impl FeedController {
     ) -> Rc<Self> {
         let initial_font_size =
             parse_saved_font_size(db.get_setting("font_size").ok().flatten().as_deref());
+        let initial_font_family =
+            parse_saved_font_family(db.get_setting("font_family").ok().flatten().as_deref());
 
         let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), frame);
         scroll_view.setHasVerticalScroller(true);
@@ -279,7 +284,10 @@ impl FeedController {
             &NSString::from_str("按 ⌘V 粘贴文字，自动新增卡片"),
             mtm,
         );
-        empty_label.setFont(Some(&default_regular_font(initial_font_size)));
+        empty_label.setFont(Some(&regular_font_for_family(
+            &initial_font_family,
+            initial_font_size,
+        )));
         empty_label.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
         empty_label.setAlignment(NSTextAlignment::Center);
         empty_label.setDrawsBackground(false);
@@ -309,6 +317,7 @@ impl FeedController {
                 backup_worker,
                 palette,
                 font_size: initial_font_size,
+                font_family: initial_font_family.clone(),
                 search_query: String::new(),
                 all_metas: Vec::new(),
                 visible_metas: Vec::new(),
@@ -352,6 +361,7 @@ impl FeedController {
                 }),
             },
             initial_font_size,
+            &initial_font_family,
         ));
         *ctrl.editor.borrow_mut() = Some(editor);
 
@@ -388,6 +398,10 @@ impl FeedController {
 
     pub fn font_size(&self) -> f64 {
         self.state.borrow().font_size
+    }
+
+    pub fn font_family(&self) -> String {
+        self.state.borrow().font_family.clone()
     }
 
     pub fn mounted_cell_for_card(&self, card_id: i64) -> Option<Retained<CardCellView>> {
@@ -819,7 +833,7 @@ impl FeedController {
 
             let editor = self.editor();
             for idx in indices_to_process {
-                let (meta, ui_state, palette, font_size, query) = {
+                let (meta, ui_state, palette, font_size, font_family, query) = {
                     let st = self.state.borrow();
                     let Some(meta) = st.visible_metas.get(idx).cloned() else {
                         continue;
@@ -833,6 +847,7 @@ impl FeedController {
                         ui_state,
                         st.palette,
                         st.font_size,
+                        st.font_family.clone(),
                         st.search_query.clone(),
                     )
                 };
@@ -867,6 +882,7 @@ impl FeedController {
                             &query,
                             &palette,
                             font_size,
+                            &font_family,
                         );
                         cell.bind(&meta, CardUiState::CollapsedView, Some(&attr), palette);
                         let (mut measured_h, overflowed) = cell.layout_for_width(feed_width, None);
@@ -888,6 +904,7 @@ impl FeedController {
                                 &query,
                                 &palette,
                                 font_size,
+                                &font_family,
                             );
                             {
                                 let mut st = self.state.borrow_mut();
@@ -917,6 +934,7 @@ impl FeedController {
                             &query,
                             &palette,
                             font_size,
+                            &font_family,
                         );
                         cell.bind(&meta, CardUiState::ExpandedView, Some(&attr), palette);
                         let (measured_h, _) = cell.layout_for_width(feed_width, None);
@@ -1075,10 +1093,10 @@ impl FeedController {
             self.finish_edit(false);
         }
 
-        let (full_text, palette, font_size) = {
+        let (full_text, palette, font_size, font_family) = {
             let st = self.state.borrow();
             let text = st.db.load_full_content(card_id).unwrap_or_default();
-            (text, st.palette, st.font_size)
+            (text, st.palette, st.font_size, st.font_family.clone())
         };
 
         let feed_width = self.current_feed_width();
@@ -1089,6 +1107,7 @@ impl FeedController {
             card_content_width(feed_width),
             &palette,
             font_size,
+            &font_family,
         );
 
         self.state.borrow_mut().active_card = Some((card_id, CardUiState::ExpandedEdit));
@@ -1519,16 +1538,16 @@ impl FeedController {
     }
 
     pub fn apply_theme(&self, palette: ThemePalette) {
-        let font_size = {
+        let (font_size, font_family) = {
             let mut st = self.state.borrow_mut();
             st.palette = palette;
-            st.font_size
+            (st.font_size, st.font_family.clone())
         };
         self.scroll_view
             .setBackgroundColor(&ns_color(palette.window_bg, 1.0));
         self.empty_label
             .setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
-        self.editor().apply_style(&palette, font_size);
+        self.editor().apply_style(&palette, font_size, &font_family);
         self.update_visible_cells(true);
     }
 
@@ -1539,7 +1558,21 @@ impl FeedController {
             return;
         }
         self.set_setting("font_size", &format!("{}", new_size as u32));
+        self.state.borrow_mut().font_size = new_size;
+        self.reflow_for_typography_change();
+    }
 
+    pub fn apply_font_family(&self, requested_family: &str) {
+        let normalized = parse_saved_font_family(Some(requested_family));
+        if self.state.borrow().font_family == normalized {
+            return;
+        }
+        self.set_setting("font_family", &normalized);
+        self.state.borrow_mut().font_family = normalized;
+        self.reflow_for_typography_change();
+    }
+
+    fn reflow_for_typography_change(&self) {
         let feed_width = self.current_feed_width();
         let vis_rect = self.scroll_view.contentView().documentVisibleRect();
         let anchor = {
@@ -1554,21 +1587,20 @@ impl FeedController {
             }
         };
 
-        let (palette, pinned_active) = {
+        let (palette, font_size, font_family, pinned_active) = {
             let mut st = self.state.borrow_mut();
-            st.font_size = new_size;
             Self::rebuild_indices_and_fenwick(&mut st, feed_width);
             let pinned = st.active_card.and_then(|(id, ui_state)| {
                 let idx = *st.id_to_index.get(&id)?;
                 let cell = st.mounted_cells.get(&id)?.clone();
                 Some((idx, ui_state, cell))
             });
-            (st.palette, pinned)
+            (st.palette, st.font_size, st.font_family.clone(), pinned)
         };
 
         self.empty_label
-            .setFont(Some(&default_regular_font(new_size)));
-        self.editor().apply_style(&palette, new_size);
+            .setFont(Some(&regular_font_for_family(&font_family, font_size)));
+        self.editor().apply_style(&palette, font_size, &font_family);
 
         if let Some((idx, ui_state, cell)) = pinned_active {
             let editor_ref = if ui_state == CardUiState::ExpandedEdit {

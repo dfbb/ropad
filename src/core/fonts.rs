@@ -7,6 +7,7 @@ pub const JETBRAINS_MONO_BOLD_TTF: &[u8] =
 pub const EMBEDDED_FONT_REGULAR_PS: &str = "JetBrainsMono-Regular";
 pub const EMBEDDED_FONT_BOLD_PS: &str = "JetBrainsMono-Bold";
 pub const EMBEDDED_FONT_FAMILY: &str = "JetBrains Mono";
+pub const EMBEDDED_FONT_DISPLAY_LABEL: &str = "JetBrains Mono (内置默认)";
 
 pub const DEFAULT_FONT_SIZE: f64 = 14.0;
 pub const MIN_FONT_SIZE: f64 = 10.0;
@@ -25,6 +26,44 @@ pub fn parse_saved_font_size(raw: Option<&str>) -> f64 {
     raw.and_then(|s| s.trim().parse::<f64>().ok())
         .map(clamp_font_size)
         .unwrap_or(DEFAULT_FONT_SIZE)
+}
+
+pub fn parse_saved_font_family(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    if trimmed.eq_ignore_ascii_case(EMBEDDED_FONT_FAMILY)
+        || trimmed == EMBEDDED_FONT_DISPLAY_LABEL
+        || trimmed.starts_with('.')
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn filter_and_sort_local_font_families<I, S>(families: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cleaned: Vec<String> = families
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_string())
+        .filter(|name| {
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.eq_ignore_ascii_case("LastResort")
+                && !name.eq_ignore_ascii_case(EMBEDDED_FONT_FAMILY)
+        })
+        .collect();
+    cleaned.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    cleaned.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    cleaned
 }
 
 pub fn format_copy_tip(text: &str) -> (usize, String) {
@@ -57,5 +96,30 @@ mod tests {
         let (count, tip) = format_copy_tip("Hello 世界 🦀");
         assert_eq!(count, 10);
         assert_eq!(tip, "已拷贝 10 字");
+    }
+
+    #[test]
+    fn test_font_family_parsing_and_local_list_filtering() {
+        assert_eq!(parse_saved_font_family(None), "");
+        assert_eq!(parse_saved_font_family(Some("   ")), "");
+        assert_eq!(parse_saved_font_family(Some("JetBrains Mono")), "");
+        assert_eq!(
+            parse_saved_font_family(Some(EMBEDDED_FONT_DISPLAY_LABEL)),
+            ""
+        );
+        assert_eq!(parse_saved_font_family(Some(".AppleSystemUIFont")), "");
+        assert_eq!(parse_saved_font_family(Some(" Menlo ")), "Menlo");
+
+        let list = filter_and_sort_local_font_families([
+            "PingFang SC",
+            ".AppleSystemUIFont",
+            "LastResort",
+            "JetBrains Mono",
+            "menlo",
+            "Menlo",
+            "Fira Code",
+            "  ",
+        ]);
+        assert_eq!(list, vec!["Fira Code", "Menlo", "PingFang SC"]);
     }
 }

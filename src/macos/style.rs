@@ -8,15 +8,19 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::NSObliquenessAttributeName;
 use objc2_app_kit::{
     NSBackgroundColorAttributeName, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSLineBreakMode,
+    NSFontAttributeName, NSFontDescriptor, NSFontDescriptorSymbolicTraits, NSFontManager,
+    NSFontTraitMask, NSForegroundColorAttributeName, NSImage, NSLineBreakMode,
     NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName,
     NSUnderlineStyle, NSUnderlineStyleAttributeName,
 };
-use objc2_foundation::{NSMutableAttributedString, NSNumber, NSRange, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSMutableAttributedString, NSNumber, NSRange, NSSize, NSString,
+};
 
 use crate::core::fonts::{
     EMBEDDED_FONT_BOLD_PS, EMBEDDED_FONT_REGULAR_PS, JETBRAINS_MONO_BOLD_TTF,
-    JETBRAINS_MONO_REGULAR_TTF, clamp_font_size,
+    JETBRAINS_MONO_REGULAR_TTF, clamp_font_size, filter_and_sort_local_font_families,
+    parse_saved_font_family,
 };
 use crate::core::icons::{ICON_SIZE, PixelIcon, rasterize_app_icon_rgba, rasterize_icon_rgba};
 use crate::core::markdown::{RenderedMarkdown, SpanKind, find_utf16_highlight_ranges};
@@ -79,6 +83,72 @@ pub fn default_bold_font(size: f64) -> Retained<NSFont> {
     ensure_embedded_fonts_registered();
     NSFont::fontWithName_size(&NSString::from_str(EMBEDDED_FONT_BOLD_PS), size)
         .unwrap_or_else(|| NSFont::monospacedSystemFontOfSize_weight(size, 0.4))
+}
+
+pub fn list_local_font_families(mtm: MainThreadMarker) -> Vec<String> {
+    let arr = NSFontManager::sharedFontManager(mtm).availableFontFamilies();
+    let count = arr.count();
+    let mut raw = Vec::with_capacity(count);
+    for idx in 0..count {
+        raw.push(arr.objectAtIndex(idx).to_string());
+    }
+    filter_and_sort_local_font_families(raw)
+}
+
+fn font_matches_family(font: &NSFont, expected_family: &str) -> bool {
+    font.familyName()
+        .is_some_and(|fam| fam.to_string().eq_ignore_ascii_case(expected_family))
+}
+
+pub fn regular_font_for_family(font_family: &str, size: f64) -> Retained<NSFont> {
+    ensure_embedded_fonts_registered();
+    let fam = parse_saved_font_family(Some(font_family));
+    if fam.is_empty() {
+        return default_regular_font(size);
+    }
+    let ns_fam = NSString::from_str(&fam);
+    if let Some(mtm) = MainThreadMarker::new() {
+        let fm = NSFontManager::sharedFontManager(mtm);
+        if let Some(f) = fm.fontWithFamily_traits_weight_size(&ns_fam, NSFontTraitMask(0), 5, size)
+        {
+            return f;
+        }
+    }
+    let desc = NSFontDescriptor::new().fontDescriptorWithFamily(&ns_fam);
+    NSFont::fontWithDescriptor_size(&desc, size)
+        .filter(|f| font_matches_family(f, &fam))
+        .or_else(|| NSFont::fontWithName_size(&ns_fam, size))
+        .unwrap_or_else(|| default_regular_font(size))
+}
+
+pub fn bold_font_for_family(font_family: &str, size: f64) -> Retained<NSFont> {
+    ensure_embedded_fonts_registered();
+    let fam = parse_saved_font_family(Some(font_family));
+    if fam.is_empty() {
+        return default_bold_font(size);
+    }
+    let ns_fam = NSString::from_str(&fam);
+    if let Some(mtm) = MainThreadMarker::new() {
+        let fm = NSFontManager::sharedFontManager(mtm);
+        if let Some(bold) =
+            fm.fontWithFamily_traits_weight_size(&ns_fam, NSFontTraitMask::BoldFontMask, 9, size)
+        {
+            return bold;
+        }
+        let reg = regular_font_for_family(&fam, size);
+        return fm.convertFont_toHaveTrait(&reg, NSFontTraitMask::BoldFontMask);
+    }
+    let reg = regular_font_for_family(&fam, size);
+    if font_matches_family(&reg, &fam) {
+        let bold_desc = reg
+            .fontDescriptor()
+            .fontDescriptorWithSymbolicTraits(NSFontDescriptorSymbolicTraits::TraitBold);
+        NSFont::fontWithDescriptor_size(&bold_desc, size)
+            .filter(|f| font_matches_family(f, &fam))
+            .unwrap_or(reg)
+    } else {
+        default_bold_font(size)
+    }
 }
 
 pub fn ns_color(rgb: Rgb, alpha: f64) -> Retained<NSColor> {
@@ -187,6 +257,7 @@ fn apply_bold_font_preserving_size(
     attr: &NSMutableAttributedString,
     range: NSRange,
     fallback_size: f64,
+    font_family: &str,
 ) {
     let end = range.location + range.length;
     let mut pos = range.location;
@@ -200,7 +271,7 @@ fn apply_bold_font_preserving_size(
             .and_then(|obj| obj.downcast_ref::<NSFont>())
             .map(|f| f.pointSize())
             .unwrap_or(fallback_size);
-        let bold_font = default_bold_font(pt_size);
+        let bold_font = bold_font_for_family(font_family, pt_size);
         let val: &AnyObject = &bold_font;
         unsafe {
             attr.addAttribute_value_range(
@@ -218,6 +289,7 @@ pub fn build_markdown_attributed_string(
     query: &str,
     palette: &ThemePalette,
     font_size: f64,
+    font_family: &str,
 ) -> Retained<NSMutableAttributedString> {
     let ns_text = NSString::from_str(&rendered.display_text);
     let attr =
@@ -229,8 +301,8 @@ pub fn build_markdown_attributed_string(
 
     let base_size = clamp_font_size(font_size);
     let full_range = NSRange::new(0, total_len);
-    let body_font = default_regular_font(base_size);
-    let code_font = default_regular_font(base_size);
+    let body_font = regular_font_for_family(font_family, base_size);
+    let code_font = regular_font_for_family(font_family, base_size);
     let fg_color = ns_color(palette.fg, 1.0);
     let muted_color = ns_color(palette.fg_muted, 1.0);
     let accent_color = ns_color(palette.accent, 1.0);
@@ -265,7 +337,7 @@ pub fn build_markdown_attributed_string(
                     4 => 1.07,
                     _ => 1.0,
                 };
-                let h_font = default_bold_font((base_size * scale).round());
+                let h_font = bold_font_for_family(font_family, (base_size * scale).round());
                 unsafe {
                     attr.addAttribute_value_range(NSFontAttributeName, &h_font, range);
                     attr.addAttribute_value_range(
@@ -276,7 +348,7 @@ pub fn build_markdown_attributed_string(
                 }
             }
             SpanKind::Bold => {
-                apply_bold_font_preserving_size(&attr, range, base_size);
+                apply_bold_font_preserving_size(&attr, range, base_size, font_family);
             }
             SpanKind::Italic => unsafe {
                 #[allow(deprecated)]
@@ -359,10 +431,18 @@ mod tests {
         let md = crate::core::markdown::render_markdown(
             "# 标题 🦀\n**粗体** *斜体* ![img](https://x/y.png) `code`",
         );
-        let attr14 = build_markdown_attributed_string(&md, "粗体", &palette, DEFAULT_FONT_SIZE);
-        let attr22 = build_markdown_attributed_string(&md, "粗体", &palette, 22.0);
+        let attr14 = build_markdown_attributed_string(&md, "粗体", &palette, DEFAULT_FONT_SIZE, "");
+        let attr22 = build_markdown_attributed_string(&md, "粗体", &palette, 22.0, "Menlo");
         assert_eq!(attr14.length(), md.utf16_len);
         assert_eq!(attr22.length(), md.utf16_len);
+
+        let menlo_reg = regular_font_for_family("Menlo", 14.0);
+        assert_eq!(
+            menlo_reg.familyName().map(|s| s.to_string()).as_deref(),
+            Some("Menlo")
+        );
+        let fallback_reg = regular_font_for_family("__NonExistentFontFamily_Ropad__", 14.0);
+        assert_eq!(fallback_reg.fontName().to_string(), EMBEDDED_FONT_REGULAR_PS);
 
         let img = build_pixel_ns_image(crate::core::icons::PixelIcon::Copy, false);
         assert_eq!(img.size().width, 16.0);
