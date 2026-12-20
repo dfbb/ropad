@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 pub const PREVIEW_HEAD_CHARS: usize = 4096;
+pub const PINNED_COPY_COUNT_THRESHOLD: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardMeta {
@@ -13,6 +14,15 @@ pub struct CardMeta {
     pub current_version: i64,
     pub char_count: usize,
     pub newline_count: usize,
+    pub copy_count: u64,
+}
+
+pub fn card_sort_key(meta: &CardMeta) -> (u8, u64, i64, i64) {
+    if meta.copy_count > PINNED_COPY_COUNT_THRESHOLD {
+        (1, meta.copy_count, meta.created_at_ms, meta.id)
+    } else {
+        (0, 0, meta.created_at_ms, meta.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +67,7 @@ CREATE TABLE IF NOT EXISTS cards (
     current_version INTEGER NOT NULL DEFAULT 1,
     char_count      INTEGER NOT NULL,
     newline_count   INTEGER NOT NULL,
+    copy_count      INTEGER NOT NULL DEFAULT 0,
     is_deleted      INTEGER NOT NULL DEFAULT 0,
     deleted_at_ms   INTEGER,
     preview_head    TEXT    NOT NULL,
@@ -124,6 +135,31 @@ impl RopadDb {
 
         let mut conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+
+        // Migrate pre-existing cards tables that predate copy_count before indexing it.
+        let has_copy_count = {
+            let mut stmt = conn.prepare("PRAGMA table_info(cards)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for name in names {
+                if name? == "copy_count" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_copy_count {
+            conn.execute(
+                "ALTER TABLE cards ADD COLUMN copy_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cards_visible_copy_order
+             ON cards(is_deleted, copy_count, created_at_ms ASC, id ASC)",
+            [],
+        )?;
 
         // Recover any uncommitted crash drafts before exposing visible card metadata.
         {
@@ -193,10 +229,14 @@ impl RopadDb {
 
     pub fn load_visible_metas(&self) -> rusqlite::Result<Vec<CardMeta>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, created_at_ms, updated_at_ms, current_version, char_count, newline_count
+            "SELECT id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count
              FROM cards
              WHERE is_deleted = 0
-             ORDER BY created_at_ms ASC, id ASC",
+             ORDER BY
+                 CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
+                 CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
+                 created_at_ms ASC,
+                 id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(CardMeta {
@@ -206,6 +246,7 @@ impl RopadDb {
                 current_version: row.get(3)?,
                 char_count: row.get::<_, i64>(4)? as usize,
                 newline_count: row.get::<_, i64>(5)? as usize,
+                copy_count: row.get::<_, i64>(6)? as u64,
             })
         })?;
         rows.collect()
@@ -218,8 +259,8 @@ impl RopadDb {
         tx.execute(
             "INSERT INTO cards (
                 created_at_ms, updated_at_ms, current_version, char_count, newline_count,
-                is_deleted, deleted_at_ms, preview_head, current_content, draft_content
-             ) VALUES (?1, ?1, 1, ?2, ?3, 0, NULL, ?4, ?5, NULL)",
+                copy_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content
+             ) VALUES (?1, ?1, 1, ?2, ?3, 0, 0, NULL, ?4, ?5, NULL)",
             params![
                 now_ms,
                 char_count as i64,
@@ -263,10 +304,26 @@ impl RopadDb {
                 current_version: 1,
                 char_count,
                 newline_count,
+                copy_count: 0,
             },
             total_inserted_cards,
             should_trigger_backup: total_inserted_cards > 0 && total_inserted_cards % 10 == 0,
         })
+    }
+
+    pub fn increment_copy_count(&mut self, card_id: i64) -> rusqlite::Result<u64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE cards SET copy_count = copy_count + 1 WHERE id = ?1",
+            params![card_id],
+        )?;
+        let copy_count: i64 = tx.query_row(
+            "SELECT copy_count FROM cards WHERE id = ?1",
+            params![card_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(copy_count as u64)
     }
 
     pub fn save_draft(&self, card_id: i64, draft: &str) -> rusqlite::Result<()> {
@@ -290,9 +347,10 @@ impl RopadDb {
             current_version,
             old_char_count,
             old_newline_count,
+            copy_count,
             current_content,
-        ): (i64, i64, i64, i64, i64, String) = tx.query_row(
-            "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count, current_content
+        ): (i64, i64, i64, i64, i64, i64, String) = tx.query_row(
+            "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, current_content
              FROM cards
              WHERE id = ?1",
             params![card_id],
@@ -304,6 +362,7 @@ impl RopadDb {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )?;
@@ -346,6 +405,7 @@ impl RopadDb {
                     current_version: next_version,
                     char_count,
                     newline_count,
+                    copy_count: copy_count as u64,
                 },
             })
         } else {
@@ -363,6 +423,7 @@ impl RopadDb {
                     current_version,
                     char_count: old_char_count as usize,
                     newline_count: old_newline_count as usize,
+                    copy_count: copy_count as u64,
                 },
             })
         }
@@ -424,18 +485,28 @@ impl RopadDb {
             params![card_id, target_version_num],
             |row| row.get(0),
         )?;
-        let (created_at_ms, updated_at_ms, current_version, old_char_count, old_newline_count): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = tx.query_row(
-            "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count
+        let (
+            created_at_ms,
+            updated_at_ms,
+            current_version,
+            old_char_count,
+            old_newline_count,
+            copy_count,
+        ): (i64, i64, i64, i64, i64, i64) = tx.query_row(
+            "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count
              FROM cards
              WHERE id = ?1",
             params![card_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )?;
 
         if target_version_num == current_version {
@@ -451,6 +522,7 @@ impl RopadDb {
                 current_version,
                 char_count: old_char_count as usize,
                 newline_count: old_newline_count as usize,
+                copy_count: copy_count as u64,
             });
         }
 
@@ -490,6 +562,7 @@ impl RopadDb {
             current_version: next_version,
             char_count,
             newline_count,
+            copy_count: copy_count as u64,
         })
     }
 
@@ -505,7 +578,14 @@ impl RopadDb {
         let q = query.trim();
         if q.is_empty() {
             let mut stmt = self.conn.prepare(
-                "SELECT id FROM cards WHERE is_deleted = 0 ORDER BY created_at_ms ASC, id ASC",
+                "SELECT id
+                 FROM cards
+                 WHERE is_deleted = 0
+                 ORDER BY
+                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
+                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
+                     created_at_ms ASC,
+                     id ASC",
             )?;
             let rows = stmt.query_map([], |row| row.get(0))?;
             return rows.collect();
@@ -518,7 +598,11 @@ impl RopadDb {
                  FROM cards_fts f
                  JOIN cards c ON c.id = f.rowid
                  WHERE cards_fts MATCH ?1 AND c.is_deleted = 0
-                 ORDER BY c.created_at_ms ASC, c.id ASC",
+                 ORDER BY
+                     CASE WHEN c.copy_count > 2 THEN 1 ELSE 0 END ASC,
+                     CASE WHEN c.copy_count > 2 THEN c.copy_count ELSE 0 END ASC,
+                     c.created_at_ms ASC,
+                     c.id ASC",
             )?;
             let rows = stmt.query_map(params![fts_query], |row| row.get(0))?;
             rows.collect()
@@ -527,7 +611,11 @@ impl RopadDb {
                 "SELECT id
                  FROM cards
                  WHERE is_deleted = 0 AND INSTR(LOWER(current_content), LOWER(?1)) > 0
-                 ORDER BY created_at_ms ASC, id ASC",
+                 ORDER BY
+                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
+                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
+                     created_at_ms ASC,
+                     id ASC",
             )?;
             let rows = stmt.query_map(params![q], |row| row.get(0))?;
             rows.collect()
@@ -536,7 +624,11 @@ impl RopadDb {
                 "SELECT id
                  FROM cards
                  WHERE is_deleted = 0 AND INSTR(current_content, ?1) > 0
-                 ORDER BY created_at_ms ASC, id ASC",
+                 ORDER BY
+                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
+                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
+                     created_at_ms ASC,
+                     id ASC",
             )?;
             let rows = stmt.query_map(params![q], |row| row.get(0))?;
             rows.collect()
@@ -546,7 +638,11 @@ impl RopadDb {
                 "SELECT id, current_content
                  FROM cards
                  WHERE is_deleted = 0
-                 ORDER BY created_at_ms ASC, id ASC",
+                 ORDER BY
+                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
+                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
+                     created_at_ms ASC,
+                     id ASC",
             )?;
             let mut matched = Vec::new();
             let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
@@ -726,6 +822,162 @@ mod tests {
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[0].0, c.id);
         assert_eq!(heads[0].1.chars().count(), PREVIEW_HEAD_CHARS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_migrate_legacy_cards_table_without_copy_count() {
+        let dir = std::env::temp_dir().join(format!("ropad_db_t6_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ropad.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cards (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at_ms   INTEGER NOT NULL,
+                    updated_at_ms   INTEGER NOT NULL,
+                    current_version INTEGER NOT NULL DEFAULT 1,
+                    char_count      INTEGER NOT NULL,
+                    newline_count   INTEGER NOT NULL,
+                    is_deleted      INTEGER NOT NULL DEFAULT 0,
+                    deleted_at_ms   INTEGER,
+                    preview_head    TEXT    NOT NULL,
+                    current_content TEXT    NOT NULL,
+                    draft_content   TEXT
+                );
+                INSERT INTO cards (
+                    created_at_ms, updated_at_ms, current_version, char_count, newline_count,
+                    is_deleted, deleted_at_ms, preview_head, current_content, draft_content
+                ) VALUES (1000, 1000, 1, 6, 0, 0, NULL, 'legacy', 'legacy', NULL);",
+            )
+            .unwrap();
+        }
+
+        let mut db = RopadDb::open(&db_path).unwrap();
+        let metas = db.load_visible_metas().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].copy_count, 0);
+        assert_eq!(db.increment_copy_count(metas[0].id).unwrap(), 1);
+        assert_eq!(db.load_visible_metas().unwrap()[0].copy_count, 1);
+
+        let idx_exists: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cards_visible_copy_order'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_increment_copy_count_persists_and_survives_edit_and_restore() {
+        let dir = std::env::temp_dir().join(format!("ropad_db_t7_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("ropad.sqlite");
+
+        let card_id = {
+            let mut db = RopadDb::open(&db_path).unwrap();
+            let c = db.insert_card("v1 payload", 1000).unwrap().meta;
+            assert_eq!(c.copy_count, 0);
+
+            assert_eq!(db.increment_copy_count(c.id).unwrap(), 1);
+            assert_eq!(db.increment_copy_count(c.id).unwrap(), 2);
+            assert_eq!(db.increment_copy_count(c.id).unwrap(), 3);
+
+            // Must not touch updated_at_ms, current_version, or card_versions
+            let m = &db.load_visible_metas().unwrap()[0];
+            assert_eq!(m.copy_count, 3);
+            assert_eq!(m.updated_at_ms, 1000);
+            assert_eq!(m.current_version, 1);
+            assert_eq!(db.list_versions(c.id).unwrap().len(), 1);
+
+            // finish_edit (no-op and real edit) preserves copy_count
+            let same = db.finish_edit(c.id, "v1 payload", 1500).unwrap();
+            assert!(!same.version_created);
+            assert_eq!(same.meta.copy_count, 3);
+
+            let edited = db.finish_edit(c.id, "v2 payload", 2000).unwrap();
+            assert!(edited.version_created);
+            assert_eq!(edited.meta.copy_count, 3);
+
+            // restore_version (same version and older version) preserves copy_count
+            let restored_same = db.restore_version(c.id, 2, 2500).unwrap();
+            assert_eq!(restored_same.copy_count, 3);
+
+            let restored_v1 = db.restore_version(c.id, 1, 3000).unwrap();
+            assert_eq!(restored_v1.current_version, 3);
+            assert_eq!(restored_v1.copy_count, 3);
+
+            c.id
+        };
+
+        // Persists across DB reopen
+        let db = RopadDb::open(&db_path).unwrap();
+        let metas = db.load_visible_metas().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].id, card_id);
+        assert_eq!(metas[0].copy_count, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_copy_count_ordering_in_load_and_search_branches() {
+        let dir = std::env::temp_dir().join(format!("ropad_db_t8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("ropad.sqlite");
+        let mut db = RopadDb::open(&db_path).unwrap();
+
+        // Insert cards in chronological order (older to newer) and assign copy_count in {5, 2, 3, 1, 4, 0}.
+        let c_cnt5 = db.insert_card("alpha 主题 Ä c5", 100).unwrap().meta;
+        let c_cnt2 = db.insert_card("alpha 主题 Ä c2", 200).unwrap().meta;
+        let c_cnt3 = db.insert_card("alpha 主题 Ä c3", 300).unwrap().meta;
+        let c_cnt1 = db.insert_card("alpha 主题 Ä c1", 400).unwrap().meta;
+        let c_cnt4 = db.insert_card("alpha 主题 Ä c4", 500).unwrap().meta;
+        let c_cnt0 = db.insert_card("alpha 主题 Ä c0", 600).unwrap().meta;
+
+        for (id, count) in [
+            (c_cnt5.id, 5),
+            (c_cnt2.id, 2),
+            (c_cnt3.id, 3),
+            (c_cnt1.id, 1),
+            (c_cnt4.id, 4),
+            (c_cnt0.id, 0),
+        ] {
+            for _ in 0..count {
+                db.increment_copy_count(id).unwrap();
+            }
+        }
+
+        // Expected order:
+        // 1) copy_count <= 2 in chronological order (ending with newest pasted c_cnt0): c_cnt2 (200), c_cnt1 (400), c_cnt0 (600)
+        // 2) copy_count > 2 after newest pasted, sorted ascending by copy_count (3, 4, 5): c_cnt3 (3), c_cnt4 (4), c_cnt5 (5)
+        let expected_ids = vec![
+            c_cnt2.id, c_cnt1.id, c_cnt0.id, c_cnt3.id, c_cnt4.id, c_cnt5.id,
+        ];
+
+        let metas = db.load_visible_metas().unwrap();
+        let actual_ids: Vec<i64> = metas.iter().map(|m| m.id).collect();
+        assert_eq!(actual_ids, expected_ids);
+
+        // Verify card_sort_key matches SQL ordering
+        let mut sorted_by_key = metas.clone();
+        sorted_by_key.reverse();
+        sorted_by_key.sort_by_key(card_sort_key);
+        assert_eq!(sorted_by_key, metas);
+
+        // All search_visible_ids branches preserve the exact same order
+        assert_eq!(db.search_visible_ids("").unwrap(), expected_ids);
+        assert_eq!(db.search_visible_ids("alpha").unwrap(), expected_ids);
+        assert_eq!(db.search_visible_ids("al").unwrap(), expected_ids);
+        assert_eq!(db.search_visible_ids("主题").unwrap(), expected_ids);
+        assert_eq!(db.search_visible_ids("ä").unwrap(), expected_ids);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

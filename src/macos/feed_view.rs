@@ -18,7 +18,7 @@ use objc2_foundation::{
 };
 
 use crate::core::backup::BackupWorker;
-use crate::core::db::{CardMeta, CardVersion, PREVIEW_HEAD_CHARS, RopadDb};
+use crate::core::db::{CardMeta, CardVersion, PREVIEW_HEAD_CHARS, RopadDb, card_sort_key};
 use crate::core::fenwick::{
     FenwickTree, LruCache, estimate_collapsed_height, needs_full_content_for_collapsed_preview,
 };
@@ -427,6 +427,15 @@ impl FeedController {
         self.state.borrow().visible_metas.len()
     }
 
+    pub fn visible_card_ids(&self) -> Vec<i64> {
+        self.state
+            .borrow()
+            .visible_metas
+            .iter()
+            .map(|m| m.id)
+            .collect()
+    }
+
     pub fn mounted_cell_count(&self) -> usize {
         self.state.borrow().mounted_cells.len()
     }
@@ -472,6 +481,21 @@ impl FeedController {
         }
         st.fenwick = FenwickTree::from_heights(&heights);
         st.last_width = feed_width;
+    }
+
+    fn rebuild_indices_preserving_heights(st: &mut FeedState, heights_by_id: &HashMap<i64, f64>) {
+        st.id_to_index.clear();
+        let mut heights = Vec::with_capacity(st.visible_metas.len());
+        for (i, meta) in st.visible_metas.iter().enumerate() {
+            st.id_to_index.insert(meta.id, i);
+            heights.push(
+                heights_by_id
+                    .get(&meta.id)
+                    .copied()
+                    .unwrap_or(CARD_CHROME_HEIGHT),
+            );
+        }
+        st.fenwick = FenwickTree::from_heights(&heights);
     }
 
     fn recycle_all_mounted(&self) {
@@ -1311,11 +1335,42 @@ impl FeedController {
         let ns = NSString::from_str(&text);
         let _ = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
 
+        let (copy_count, order_changed) = {
+            let mut st = self.state.borrow_mut();
+            let copy_count = st.db.increment_copy_count(card_id).unwrap_or(1);
+            if let Some(m) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
+                m.copy_count = copy_count;
+            }
+            if let Some(&idx) = st.id_to_index.get(&card_id)
+                && let Some(m) = st.visible_metas.get_mut(idx)
+            {
+                m.copy_count = copy_count;
+            }
+            st.all_metas.sort_by_key(card_sort_key);
+
+            let order_changed = !st.visible_metas.is_sorted_by_key(card_sort_key);
+            if order_changed {
+                let heights_by_id: HashMap<i64, f64> = st
+                    .visible_metas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (m.id, st.fenwick.height_at(i)))
+                    .collect();
+                st.visible_metas.sort_by_key(card_sort_key);
+                Self::rebuild_indices_preserving_heights(&mut st, &heights_by_id);
+            }
+            (copy_count, order_changed)
+        };
+
+        if order_changed {
+            self.update_visible_cells(true);
+        }
+
         if let Some(cell) = self.state.borrow().mounted_cells.get(&card_id).cloned() {
             cell.flash_copied_icon();
         }
 
-        let (char_count, tip_text) = format_copy_tip(&text);
+        let (char_count, tip_text) = format_copy_tip(&text, copy_count);
         let tip_cb = self.state.borrow().copy_tip_callback.clone();
         if let Some(cb) = tip_cb {
             cb(char_count, tip_text);
@@ -1426,7 +1481,7 @@ impl FeedController {
         self.collapse_active_card(true);
 
         let feed_width = self.current_feed_width();
-        let (was_searching, new_count) = {
+        let (was_searching, needs_rebind, new_idx, new_count) = {
             let mut st = self.state.borrow_mut();
             let Ok(outcome) = st.db.insert_card(text, now_ms()) else {
                 return;
@@ -1437,15 +1492,22 @@ impl FeedController {
                 worker.trigger();
             }
 
+            let new_id = outcome.meta.id;
             st.all_metas.push(outcome.meta.clone());
+            st.all_metas.sort_by_key(card_sort_key);
+
             if !st.search_query.trim().is_empty() {
                 st.search_query.clear();
                 st.rendered_cache.clear();
                 st.visible_metas = st.all_metas.clone();
                 Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-                (true, st.visible_metas.len())
+                let new_idx = st
+                    .id_to_index
+                    .get(&new_id)
+                    .copied()
+                    .unwrap_or_else(|| st.visible_metas.len().saturating_sub(1));
+                (true, true, new_idx, st.visible_metas.len())
             } else {
-                let idx = st.visible_metas.len();
                 let (avg_char_w, est_line_h) = estimated_metrics_for_font(st.font_size);
                 let est_h = estimate_collapsed_height(
                     outcome.meta.char_count,
@@ -1455,19 +1517,62 @@ impl FeedController {
                     est_line_h,
                     CARD_CHROME_HEIGHT,
                 );
-                st.id_to_index.insert(outcome.meta.id, idx);
-                st.visible_metas.push(outcome.meta);
-                st.fenwick.push(est_h);
-                (false, st.visible_metas.len())
+                let append_at_end = st
+                    .visible_metas
+                    .last()
+                    .is_none_or(|last| card_sort_key(last) <= card_sort_key(&outcome.meta));
+                if append_at_end {
+                    let idx = st.visible_metas.len();
+                    st.id_to_index.insert(new_id, idx);
+                    st.visible_metas.push(outcome.meta);
+                    st.fenwick.push(est_h);
+                    (false, false, idx, st.visible_metas.len())
+                } else {
+                    let mut heights_by_id: HashMap<i64, f64> = st
+                        .visible_metas
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (m.id, st.fenwick.height_at(i)))
+                        .collect();
+                    heights_by_id.insert(new_id, est_h);
+                    st.visible_metas.push(outcome.meta);
+                    st.visible_metas.sort_by_key(card_sort_key);
+                    Self::rebuild_indices_preserving_heights(&mut st, &heights_by_id);
+                    let new_idx = st
+                        .id_to_index
+                        .get(&new_id)
+                        .copied()
+                        .unwrap_or_else(|| st.visible_metas.len().saturating_sub(1));
+                    (false, true, new_idx, st.visible_metas.len())
+                }
             }
         };
 
         if was_searching {
             self.recycle_all_mounted();
+        }
+        if needs_rebind {
             self.update_visible_cells(true);
         }
         self.notify_chrome(new_count, was_searching);
-        self.scroll_to_bottom();
+        if new_idx + 1 == new_count {
+            self.scroll_to_bottom();
+        } else {
+            let vis_h = self
+                .scroll_view
+                .contentView()
+                .documentVisibleRect()
+                .size
+                .height;
+            let target_y = {
+                let st = self.state.borrow();
+                let card_bottom =
+                    TOP_PADDING + st.fenwick.prefix_sum(new_idx) + st.fenwick.height_at(new_idx);
+                (card_bottom - vis_h).max(0.0)
+            };
+            self.scroll_to_y(target_y);
+            self.update_visible_cells(false);
+        }
     }
 
     fn refresh_active_search_results(&self) {

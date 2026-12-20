@@ -188,22 +188,73 @@ fn main() {
             );
             *captured_cb.borrow_mut() = Some((cnt, msg));
         }));
+        let initial_ids = feed.visible_card_ids();
+        let card_a_id = initial_ids[10];
+        let card_b_id = initial_ids[20];
+        assert_ne!(card_a_id, card5_id);
+        assert_ne!(card_b_id, card5_id);
+
         let expected_chars = tall_text.chars().count();
         let copied_chars = feed.copy_card(newest_id);
         assert_eq!(copied_chars, expected_chars);
+        let expected_tip_1 = format!("第1次拷贝，拷贝{expected_chars}字");
         assert_eq!(
             *captured_tip.borrow(),
-            Some((expected_chars, format!("已拷贝 {expected_chars} 字")))
+            Some((expected_chars, expected_tip_1.clone()))
         );
+        assert_eq!(toast.visible_tip_text(), Some(expected_tip_1));
         assert_eq!(
-            toast.visible_tip_text(),
-            Some(format!("已拷贝 {expected_chars} 字"))
+            feed.visible_card_ids(),
+            initial_ids,
+            "1st copy (<= 2) must keep chronological order"
+        );
+
+        let copied_chars_2 = feed.copy_card(newest_id);
+        assert_eq!(copied_chars_2, expected_chars);
+        let expected_tip_2 = format!("第2次拷贝，拷贝{expected_chars}字");
+        assert_eq!(
+            *captured_tip.borrow(),
+            Some((expected_chars, expected_tip_2.clone()))
+        );
+        assert_eq!(toast.visible_tip_text(), Some(expected_tip_2));
+        assert_eq!(
+            feed.visible_card_ids(),
+            initial_ids,
+            "2nd copy (<= 2) must still keep chronological order"
+        );
+
+        // Copy two earlier cards > 2 times: card_a (4x) and card_b (3x)
+        // Cards with copy_count > 2 move below newest_id sorted low-to-high (3 then 4)
+        for _ in 0..4 {
+            feed.copy_card(card_a_id);
+        }
+        for _ in 0..3 {
+            feed.copy_card(card_b_id);
+        }
+        let reordered_ids = feed.visible_card_ids();
+        assert_eq!(reordered_ids.len(), initial_ids.len());
+        assert_eq!(
+            &reordered_ids[reordered_ids.len() - 3..],
+            &[newest_id, card_b_id, card_a_id],
+            "cards with copy_count > 2 must move below newest_id sorted ascending (3 then 4)"
+        );
+
+        // Freshly pasted card (copy_count == 0) must land right above copy_count > 2 cards
+        feed.insert_pasted_text("freshly pasted after pinned");
+        let after_paste_ids = feed.visible_card_ids();
+        assert_eq!(after_paste_ids.len(), initial_ids.len() + 1);
+        let pasted_id = after_paste_ids[after_paste_ids.len() - 3];
+        assert!(pasted_id > newest_id);
+        assert_eq!(
+            &after_paste_ids[after_paste_ids.len() - 4..],
+            &[newest_id, pasted_id, card_b_id, card_a_id],
+            "newly pasted card (copy_count=0) must insert right above pinned (>2) cards"
         );
         toast.cancel_timer();
 
         // Soft-delete decrements visible cards cleanly
         feed.soft_delete_card_without_prompt(card5_id);
-        assert_eq!(feed.visible_card_count(), 200);
+        assert_eq!(feed.visible_card_count(), 201);
 
         feed.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

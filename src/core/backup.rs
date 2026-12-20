@@ -38,6 +38,7 @@ CREATE TABLE cards (
     current_version INTEGER NOT NULL DEFAULT 1,
     char_count      INTEGER NOT NULL,
     newline_count   INTEGER NOT NULL,
+    copy_count      INTEGER NOT NULL DEFAULT 0,
     is_deleted      INTEGER NOT NULL DEFAULT 0,
     deleted_at_ms   INTEGER,
     preview_head    TEXT    NOT NULL,
@@ -46,6 +47,7 @@ CREATE TABLE cards (
 );
 
 CREATE INDEX idx_cards_visible_order ON cards(is_deleted, created_at_ms ASC, id ASC);
+CREATE INDEX idx_cards_visible_copy_order ON cards(is_deleted, copy_count, created_at_ms ASC, id ASC);
 
 CREATE TABLE card_versions (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -139,7 +141,7 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
     {
         let mut stmt = conn.prepare(
             "SELECT id, created_at_ms, updated_at_ms, current_version, char_count, newline_count,
-                    is_deleted, deleted_at_ms, preview_head, current_content, draft_content
+                    copy_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content
              FROM cards
              ORDER BY id ASC",
         )?;
@@ -151,15 +153,16 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
             let current_version: i64 = row.get(3)?;
             let char_count: i64 = row.get(4)?;
             let newline_count: i64 = row.get(5)?;
-            let is_deleted: i64 = row.get(6)?;
-            let deleted_at_ms: Option<i64> = row.get(7)?;
-            let preview_head: String = row.get(8)?;
-            let current_content: String = row.get(9)?;
-            let draft_content: Option<String> = row.get(10)?;
+            let copy_count: i64 = row.get(6)?;
+            let is_deleted: i64 = row.get(7)?;
+            let deleted_at_ms: Option<i64> = row.get(8)?;
+            let preview_head: String = row.get(9)?;
+            let current_content: String = row.get(10)?;
+            let draft_content: Option<String> = row.get(11)?;
 
             write!(
                 w,
-                "INSERT INTO cards (id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content) VALUES ({id}, {created_at_ms}, {updated_at_ms}, {current_version}, {char_count}, {newline_count}, {is_deleted}, "
+                "INSERT INTO cards (id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content) VALUES ({id}, {created_at_ms}, {updated_at_ms}, {current_version}, {char_count}, {newline_count}, {copy_count}, {is_deleted}, "
             )?;
             match deleted_at_ms {
                 Some(ts) => write!(w, "{ts}")?,
@@ -268,8 +271,12 @@ mod tests {
         src_db
             .finish_edit(c1.id, &format!("{tricky} v2"), 2000)
             .unwrap();
+        for _ in 0..4 {
+            src_db.increment_copy_count(c1.id).unwrap();
+        }
         let c2 = src_db.insert_card("to be soft deleted", 3000).unwrap().meta;
         src_db.soft_delete_card(c2.id, 3500).unwrap();
+        let c3 = src_db.insert_card("newer unpinned card", 4000).unwrap().meta;
 
         export_sql_gz(&src_db_path, &gz_path).unwrap();
         assert!(gz_path.is_file());
@@ -294,7 +301,13 @@ mod tests {
             restored.get_setting("theme").unwrap().as_deref(),
             Some("TokyoNight")
         );
-        assert_eq!(restored.load_visible_metas().unwrap().len(), 1);
+        let metas = restored.load_visible_metas().unwrap();
+        assert_eq!(metas.len(), 2);
+        // c3 (copy_count=0) stays in chronological group before c1 (copy_count=4 > 2)
+        assert_eq!(metas[0].id, c3.id);
+        assert_eq!(metas[0].copy_count, 0);
+        assert_eq!(metas[1].id, c1.id);
+        assert_eq!(metas[1].copy_count, 4);
         assert_eq!(
             restored.load_full_content(c1.id).unwrap(),
             format!("{tricky} v2")

@@ -391,7 +391,8 @@ impl CopyTipToastView {
         iv.label.setStringValue(&NSString::from_str(text));
         iv.label.sizeToFit();
         let label_w = iv.label.frame().size.width.ceil();
-        let toast_w = (32.0 + label_w + 14.0).clamp(124.0, 280.0);
+        let max_w = (root_bounds.size.width - 36.0).clamp(280.0, 460.0);
+        let toast_w = (32.0 + label_w + 14.0).clamp(148.0, max_w);
         iv.width_cell.set(toast_w);
         iv.label.setFrame(NSRect::new(
             NSPoint::new(32.0, 7.0),
