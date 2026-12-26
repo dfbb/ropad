@@ -2,7 +2,7 @@
 name = "ropad"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 rusqlite = { version = "0.34", features = ["bundled"] }

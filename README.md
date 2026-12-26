@@ -1,5 +1,7 @@
 # Ropad
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 A native macOS infinite text-card notepad written in Rust and AppKit. Press `⌘V` anywhere in the feed to permanently capture text snippets as Markdown cards, search across hundreds of thousands of lines without lag, and keep every edit backed up locally in SQLite.
 
 <p align="center">
@@ -84,4 +86,4 @@ cargo test --test macos_ui
 
 ## License
 
-MIT
+MIT + No Capture License (MITNC-1.1). See [LICENSE](LICENSE).
