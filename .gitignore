@@ -1,4 +1,11 @@
 /target*
 /dist
 /.superpowers/
+/.scratch/
+/.agy-memory/
+/docs/
+/GLOSSARY.md
 .DS_Store
+*.swp
+*.swo
+*~

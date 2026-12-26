@@ -1,7 +1,10 @@
 pub mod backup;
 pub mod db;
+pub mod feed;
 pub mod fenwick;
 pub mod fonts;
 pub mod icons;
 pub mod markdown;
+pub mod preferences;
 pub mod theme;
+pub mod window_frame;

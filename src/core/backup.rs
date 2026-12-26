@@ -1,12 +1,16 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use rusqlite::{Connection, OpenFlags};
+
+use crate::core::db::{
+    CARD_VERSIONS_COLUMNS, CARDS_COLUMNS, SCHEMA_BASE_SQL, SCHEMA_COPY_INDEX_SQL, SCHEMA_FTS_SQL,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
@@ -16,7 +20,7 @@ pub enum BackupError {
     Io(#[from] std::io::Error),
 }
 
-const BACKUP_PREAMBLE_SQL: &str = "\
+const BACKUP_DROP_SQL: &str = "\
 PRAGMA foreign_keys = OFF;
 BEGIN TRANSACTION;
 DROP TRIGGER IF EXISTS trg_cards_au;
@@ -25,57 +29,9 @@ DROP TABLE IF EXISTS cards_fts;
 DROP TABLE IF EXISTS card_versions;
 DROP TABLE IF EXISTS cards;
 DROP TABLE IF EXISTS settings;
-
-CREATE TABLE settings (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE cards (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at_ms   INTEGER NOT NULL,
-    updated_at_ms   INTEGER NOT NULL,
-    current_version INTEGER NOT NULL DEFAULT 1,
-    char_count      INTEGER NOT NULL,
-    newline_count   INTEGER NOT NULL,
-    copy_count      INTEGER NOT NULL DEFAULT 0,
-    is_deleted      INTEGER NOT NULL DEFAULT 0,
-    deleted_at_ms   INTEGER,
-    preview_head    TEXT    NOT NULL,
-    current_content TEXT    NOT NULL,
-    draft_content   TEXT
-);
-
-CREATE INDEX idx_cards_visible_order ON cards(is_deleted, created_at_ms ASC, id ASC);
-CREATE INDEX idx_cards_visible_copy_order ON cards(is_deleted, copy_count, created_at_ms ASC, id ASC);
-
-CREATE TABLE card_versions (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    card_id       INTEGER NOT NULL REFERENCES cards(id),
-    version_num   INTEGER NOT NULL,
-    content       TEXT    NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    UNIQUE(card_id, version_num)
-);
 ";
 
-const BACKUP_EPILOGUE_SQL: &str = "\
-CREATE VIRTUAL TABLE cards_fts USING fts5(
-    current_content,
-    content='cards',
-    content_rowid='id',
-    tokenize='trigram'
-);
-
-CREATE TRIGGER trg_cards_ai AFTER INSERT ON cards BEGIN
-    INSERT INTO cards_fts(rowid, current_content) VALUES (new.id, new.current_content);
-END;
-
-CREATE TRIGGER trg_cards_au AFTER UPDATE OF current_content ON cards BEGIN
-    INSERT INTO cards_fts(cards_fts, rowid, current_content) VALUES ('delete', old.id, old.current_content);
-    INSERT INTO cards_fts(rowid, current_content) VALUES (new.id, new.current_content);
-END;
-
+const BACKUP_REBUILD_SQL: &str = "\
 INSERT INTO cards_fts(cards_fts) VALUES('rebuild');
 COMMIT;
 PRAGMA foreign_keys = ON;
@@ -120,7 +76,9 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
     let tmp_file = File::create(&tmp_path)?;
     let mut w = GzEncoder::new(BufWriter::new(tmp_file), Compression::default());
 
-    w.write_all(BACKUP_PREAMBLE_SQL.as_bytes())?;
+    w.write_all(BACKUP_DROP_SQL.as_bytes())?;
+    w.write_all(SCHEMA_BASE_SQL.as_bytes())?;
+    w.write_all(SCHEMA_COPY_INDEX_SQL.as_bytes())?;
 
     // Export settings
     {
@@ -139,12 +97,8 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
 
     // Export all cards (including soft-deleted rows)
     {
-        let mut stmt = conn.prepare(
-            "SELECT id, created_at_ms, updated_at_ms, current_version, char_count, newline_count,
-                    copy_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content
-             FROM cards
-             ORDER BY id ASC",
-        )?;
+        let sql = format!("SELECT {CARDS_COLUMNS} FROM cards ORDER BY id ASC");
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -162,7 +116,7 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
 
             write!(
                 w,
-                "INSERT INTO cards (id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content) VALUES ({id}, {created_at_ms}, {updated_at_ms}, {current_version}, {char_count}, {newline_count}, {copy_count}, {is_deleted}, "
+                "INSERT INTO cards ({CARDS_COLUMNS}) VALUES ({id}, {created_at_ms}, {updated_at_ms}, {current_version}, {char_count}, {newline_count}, {copy_count}, {is_deleted}, "
             )?;
             match deleted_at_ms {
                 Some(ts) => write!(w, "{ts}")?,
@@ -180,11 +134,8 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
 
     // Export all card_versions
     {
-        let mut stmt = conn.prepare(
-            "SELECT id, card_id, version_num, content, created_at_ms
-             FROM card_versions
-             ORDER BY id ASC",
-        )?;
+        let sql = format!("SELECT {CARD_VERSIONS_COLUMNS} FROM card_versions ORDER BY id ASC");
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -195,14 +146,15 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
 
             write!(
                 w,
-                "INSERT INTO card_versions (id, card_id, version_num, content, created_at_ms) VALUES ({id}, {card_id}, {version_num}, "
+                "INSERT INTO card_versions ({CARD_VERSIONS_COLUMNS}) VALUES ({id}, {card_id}, {version_num}, "
             )?;
             write_sql_text(&mut w, &content)?;
             writeln!(w, ", {created_at_ms});")?;
         }
     }
 
-    w.write_all(BACKUP_EPILOGUE_SQL.as_bytes())?;
+    w.write_all(SCHEMA_FTS_SQL.as_bytes())?;
+    w.write_all(BACKUP_REBUILD_SQL.as_bytes())?;
     drop(conn);
 
     let mut buf_writer = w.finish()?;
@@ -218,20 +170,33 @@ pub fn export_sql_gz(db_path: &Path, dest_gz_path: &Path) -> Result<(), BackupEr
 pub struct BackupWorker {
     tx: Option<mpsc::Sender<()>>,
     handle: Option<thread::JoinHandle<()>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl BackupWorker {
     pub fn spawn(db_path: PathBuf, dest_gz_path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel::<()>();
+        let last_error = Arc::new(Mutex::new(None));
+        let err_slot = Arc::clone(&last_error);
         let handle = thread::spawn(move || {
             while rx.recv().is_ok() {
                 while rx.try_recv().is_ok() {}
-                let _ = export_sql_gz(&db_path, &dest_gz_path);
+                match export_sql_gz(&db_path, &dest_gz_path) {
+                    Ok(()) => {
+                        *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        eprintln!("ropad: backup failed: {msg}");
+                        *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+                    }
+                }
             }
         });
         Self {
             tx: Some(tx),
             handle: Some(handle),
+            last_error,
         }
     }
 
@@ -241,11 +206,19 @@ impl BackupWorker {
         }
     }
 
-    pub fn shutdown(mut self) {
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn shutdown(mut self) -> Option<String> {
         drop(self.tx.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        self.last_error()
     }
 }
 
@@ -333,10 +306,116 @@ mod tests {
         let worker = BackupWorker::spawn(db_path, gz_path.clone());
         worker.trigger();
         worker.trigger();
-        worker.shutdown();
+        assert_eq!(worker.shutdown(), None);
 
         assert!(gz_path.is_file());
         assert!(!gz_path.parent().unwrap().join(".ropad.sql.gz.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sqlite_master_parity_between_fresh_and_restored_db() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        fn normalize_sql(sql: Option<String>) -> Option<String> {
+            sql.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+
+        fn read_schema_rows(path: &Path) -> Vec<(String, String, String, Option<String>)> {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name, tbl_name, sql
+                     FROM sqlite_master
+                     ORDER BY type ASC, name ASC, tbl_name ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    normalize_sql(row.get::<_, Option<String>>(3)?),
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        }
+
+        let dir = std::env::temp_dir().join(format!("ropad_bak_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fresh_db_path = dir.join("fresh.sqlite");
+        let gz_path = dir.join("ropad.sql.gz");
+        let restored_db_path = dir.join("restored.sqlite");
+
+        let mut fresh_db = crate::core::db::RopadDb::open(&fresh_db_path).unwrap();
+        fresh_db.insert_card("parity payload", 1000).unwrap();
+        drop(fresh_db);
+
+        export_sql_gz(&fresh_db_path, &gz_path).unwrap();
+        let mut sql = String::new();
+        GzDecoder::new(File::open(&gz_path).unwrap())
+            .read_to_string(&mut sql)
+            .unwrap();
+        let restored_conn = rusqlite::Connection::open(&restored_db_path).unwrap();
+        restored_conn.execute_batch(&sql).unwrap();
+        drop(restored_conn);
+
+        let fresh_rows = read_schema_rows(&fresh_db_path);
+        let restored_rows = read_schema_rows(&restored_db_path);
+        assert!(
+            fresh_rows.iter().any(|(t, name, _, _)| t == "table" && name.starts_with("cards_fts_")),
+            "parity check must include FTS5 shadow tables"
+        );
+        assert_eq!(fresh_rows, restored_rows);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_backup_worker_exposes_and_clears_last_error() {
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("ropad_bak_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ropad.sqlite");
+        let blocker_path = dir.join("backup_parent");
+        let gz_path = blocker_path.join("ropad.sql.gz");
+
+        let mut db = crate::core::db::RopadDb::open(&db_path).unwrap();
+        db.insert_card("backup error visibility", 1234).unwrap();
+        drop(db);
+
+        // Parent path starts as a regular file so backup fails
+        std::fs::write(&blocker_path, b"not a directory").unwrap();
+
+        let worker = BackupWorker::spawn(db_path, gz_path.clone());
+        worker.trigger();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_err = None;
+        while Instant::now() < deadline {
+            if let Some(err) = worker.last_error() {
+                observed_err = Some(err);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            observed_err.is_some(),
+            "BackupWorker must report failure via last_error()"
+        );
+
+        // Replace blocking file with a directory and trigger again
+        std::fs::remove_file(&blocker_path).unwrap();
+        std::fs::create_dir_all(&blocker_path).unwrap();
+        worker.trigger();
+
+        let final_err = worker.shutdown();
+        assert_eq!(final_err, None);
+        assert!(gz_path.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

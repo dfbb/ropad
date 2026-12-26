@@ -66,11 +66,6 @@ where
     cleaned
 }
 
-pub fn format_copy_tip(text: &str, copy_count: u64) -> (usize, String) {
-    let char_count = text.chars().count();
-    (char_count, format!("第{copy_count}次拷贝，拷贝{char_count}字"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,21 +80,13 @@ mod tests {
     }
 
     #[test]
-    fn test_font_size_clamping_and_copy_tip_format() {
+    fn test_font_size_clamping() {
         assert_eq!(parse_saved_font_size(None), DEFAULT_FONT_SIZE);
         assert_eq!(parse_saved_font_size(Some("abc")), DEFAULT_FONT_SIZE);
         assert_eq!(parse_saved_font_size(Some("16")), 16.0);
         assert_eq!(parse_saved_font_size(Some("6")), MIN_FONT_SIZE);
         assert_eq!(parse_saved_font_size(Some("99")), MAX_FONT_SIZE);
         assert_eq!(clamp_font_size(f64::NAN), DEFAULT_FONT_SIZE);
-
-        let (count, tip) = format_copy_tip("Hello 世界 🦀", 1);
-        assert_eq!(count, 10);
-        assert_eq!(tip, "第1次拷贝，拷贝10字");
-
-        let (count3, tip3) = format_copy_tip("Hello 世界 🦀", 3);
-        assert_eq!(count3, 10);
-        assert_eq!(tip3, "第3次拷贝，拷贝10字");
     }
 
     #[test]

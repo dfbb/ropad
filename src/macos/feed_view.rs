@@ -1,8 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -17,39 +15,19 @@ use objc2_foundation::{
     NSRect, NSSize, NSString,
 };
 
-use crate::core::backup::BackupWorker;
-use crate::core::db::{CardMeta, CardVersion, PREVIEW_HEAD_CHARS, RopadDb, card_sort_key};
-use crate::core::fenwick::{
-    FenwickTree, LruCache, estimate_collapsed_height, needs_full_content_for_collapsed_preview,
+use crate::core::db::CardVersion;
+use crate::core::feed::{
+    CardMeasurement, CardUiState, ChromeState, CopiedCard, Feed, FeedMode, FocusTarget, Viewport,
+    ViewportPlan, card_content_width,
 };
-use crate::core::fonts::{
-    clamp_font_size, format_copy_tip, parse_saved_font_family, parse_saved_font_size,
-};
-use crate::core::markdown::{RenderedMarkdown, render_markdown};
+use crate::core::fonts::{clamp_font_size, parse_saved_font_family};
 use crate::core::theme::ThemePalette;
 use crate::macos::card_view::{
-    CARD_CHROME_HEIGHT, CardActionCallbacks, CardCellView, CardUiState, EditorCallbacks,
-    SharedCardEditor, card_content_width,
+    CardActionCallbacks, CardCellView, EditorCallbacks, SharedCardEditor,
 };
-use crate::macos::style::{build_markdown_attributed_string, ns_color, regular_font_for_family};
-
-const TOP_PADDING: f64 = 12.0;
-const BOTTOM_PADDING: f64 = 52.0;
-const OVERSCAN_PX: f64 = 320.0;
-const CACHE_CAPACITY: usize = 256;
-
-fn estimated_metrics_for_font(font_size: f64) -> (f64, f64) {
-    let avg_char_w = (font_size * 0.62).max(5.0);
-    let est_line_h = (font_size * 1.45).ceil().max(15.0);
-    (avg_char_w, est_line_h)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::macos::style::{
+    build_markdown_attributed_string, make_static_label, ns_color, regular_font_for_family,
+};
 
 struct LayoutGuard<'a>(&'a Cell<bool>);
 
@@ -100,11 +78,8 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let should_focus_feed = self
-                .ivars()
-                .controller
-                .borrow()
-                .upgrade()
+            let ctrl = self.ivars().controller.borrow().upgrade();
+            let should_focus_feed = ctrl
                 .map(|c| !matches!(c.active_card(), Some((_, CardUiState::ExpandedEdit))))
                 .unwrap_or(true);
             if should_focus_feed
@@ -140,7 +115,7 @@ define_class!(
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             let ctrl = self.ivars().controller.borrow().upgrade();
             if let Some(ctrl) = ctrl {
-                ctrl.collapse_active_card(true);
+                ctrl.handle_escape();
             }
         }
     }
@@ -181,7 +156,7 @@ define_class!(
         fn on_bounds_changed(&self, _notification: &NSNotification) {
             let ctrl = self.ivars().controller.borrow().upgrade();
             if let Some(ctrl) = ctrl {
-                ctrl.on_clip_bounds_changed();
+                ctrl.sync_viewport();
             }
         }
     }
@@ -201,40 +176,34 @@ impl FeedBoundsObserver {
 }
 
 // ---------------------------------------------------------------------------
-// FeedController (single owner of RopadDb + BackupWorker + virtualized pool)
+// FeedController (thin AppKit adapter over core::feed::Feed)
 // ---------------------------------------------------------------------------
 
-struct FeedState {
-    db: RopadDb,
-    backup_worker: Option<BackupWorker>,
-    palette: ThemePalette,
-    font_size: f64,
-    font_family: String,
-    search_query: String,
-    all_metas: Vec<CardMeta>,
-    visible_metas: Vec<CardMeta>,
-    id_to_index: HashMap<i64, usize>,
-    fenwick: FenwickTree,
-    preview_cache: LruCache<String>,
-    rendered_cache: LruCache<RenderedMarkdown>,
-    mounted_cells: HashMap<i64, Retained<CardCellView>>,
-    recycle_pool: Vec<Retained<CardCellView>>,
-    active_card: Option<(i64, CardUiState)>,
-    last_width: f64,
-    chrome_callback: Option<Rc<dyn Fn(usize, bool)>>,
-    copy_tip_callback: Option<Rc<dyn Fn(usize, String)>>,
+struct FeedCallbacks {
+    chrome: Option<Rc<dyn Fn(ChromeState)>>,
+    status_toast: Option<Rc<dyn Fn(String)>>,
 }
 
 pub struct FeedController {
     mtm: MainThreadMarker,
+    feed: RefCell<Feed>,
     scroll_view: Retained<NSScrollView>,
     doc_view: Retained<FeedDocumentView>,
     empty_label: Retained<NSTextField>,
     bounds_observer: Retained<FeedBoundsObserver>,
     editor: RefCell<Option<Rc<SharedCardEditor>>>,
+    mounted_cells: RefCell<HashMap<i64, Retained<CardCellView>>>,
+    recycle_pool: RefCell<Vec<Retained<CardCellView>>>,
+    callbacks: RefCell<FeedCallbacks>,
     self_weak: RefCell<Weak<FeedController>>,
+    palette: Cell<ThemePalette>,
+    font_size: Cell<f64>,
+    font_family: RefCell<String>,
+    last_layout_width: Cell<f64>,
+    last_editor_generation: Cell<Option<u64>>,
+    last_editor_height: Cell<f64>,
+    editor_height_dirty: Cell<bool>,
     in_layout: Cell<bool>,
-    state: RefCell<FeedState>,
 }
 
 impl Drop for FeedController {
@@ -250,15 +219,14 @@ impl Drop for FeedController {
 impl FeedController {
     pub fn new(
         mtm: MainThreadMarker,
-        db: RopadDb,
-        backup_worker: Option<BackupWorker>,
+        mut feed: Feed,
         palette: ThemePalette,
+        initial_font_size: f64,
+        initial_font_family: &str,
         frame: NSRect,
     ) -> Rc<Self> {
-        let initial_font_size =
-            parse_saved_font_size(db.get_setting("font_size").ok().flatten().as_deref());
-        let initial_font_family =
-            parse_saved_font_family(db.get_setting("font_family").ok().flatten().as_deref());
+        let initial_font_size = clamp_font_size(initial_font_size);
+        let initial_font_family = parse_saved_font_family(Some(initial_font_family));
 
         let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), frame);
         scroll_view.setHasVerticalScroller(true);
@@ -280,20 +248,13 @@ impl FeedController {
         );
         doc_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
 
-        let empty_label = NSTextField::labelWithString(
-            &NSString::from_str("按 ⌘V 粘贴文字，自动新增卡片"),
+        let empty_label = make_static_label(
             mtm,
+            "",
+            &regular_font_for_family(&initial_font_family, initial_font_size),
+            &ns_color(palette.fg_muted, 1.0),
         );
-        empty_label.setFont(Some(&regular_font_for_family(
-            &initial_font_family,
-            initial_font_size,
-        )));
-        empty_label.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
         empty_label.setAlignment(NSTextAlignment::Center);
-        empty_label.setDrawsBackground(false);
-        empty_label.setBezeled(false);
-        empty_label.setEditable(false);
-        empty_label.setSelectable(false);
         empty_label.setHidden(true);
         doc_view.addSubview(&empty_label);
 
@@ -303,35 +264,36 @@ impl FeedController {
 
         let bounds_observer = FeedBoundsObserver::new(mtm);
 
+        feed.set_typography(initial_font_size, &initial_font_family);
+        feed.set_viewport(Viewport {
+            width: initial_w,
+            top_y: 0.0,
+            height: initial_h,
+        });
+
         let ctrl = Rc::new(Self {
             mtm,
+            feed: RefCell::new(feed),
             scroll_view: scroll_view.clone(),
             doc_view: doc_view.clone(),
             empty_label,
             bounds_observer: bounds_observer.clone(),
             editor: RefCell::new(None),
-            self_weak: RefCell::new(Weak::new()),
-            in_layout: Cell::new(false),
-            state: RefCell::new(FeedState {
-                db,
-                backup_worker,
-                palette,
-                font_size: initial_font_size,
-                font_family: initial_font_family.clone(),
-                search_query: String::new(),
-                all_metas: Vec::new(),
-                visible_metas: Vec::new(),
-                id_to_index: HashMap::new(),
-                fenwick: FenwickTree::from_heights(&[]),
-                preview_cache: LruCache::new(CACHE_CAPACITY),
-                rendered_cache: LruCache::new(CACHE_CAPACITY),
-                mounted_cells: HashMap::new(),
-                recycle_pool: Vec::new(),
-                active_card: None,
-                last_width: initial_w,
-                chrome_callback: None,
-                copy_tip_callback: None,
+            mounted_cells: RefCell::new(HashMap::new()),
+            recycle_pool: RefCell::new(Vec::new()),
+            callbacks: RefCell::new(FeedCallbacks {
+                chrome: None,
+                status_toast: None,
             }),
+            self_weak: RefCell::new(Weak::new()),
+            palette: Cell::new(palette),
+            font_size: Cell::new(initial_font_size),
+            font_family: RefCell::new(initial_font_family.clone()),
+            last_layout_width: Cell::new(initial_w),
+            last_editor_generation: Cell::new(None),
+            last_editor_height: Cell::new(24.0),
+            editor_height_dirty: Cell::new(false),
+            in_layout: Cell::new(false),
         });
 
         *ctrl.self_weak.borrow_mut() = Rc::downgrade(&ctrl);
@@ -344,9 +306,9 @@ impl FeedController {
         let editor = Rc::new(SharedCardEditor::new(
             mtm,
             EditorCallbacks {
-                on_text_changed: Rc::new(move |card_id, _text, editor_h| {
+                on_text_changed: Rc::new(move |card_id, text, editor_h| {
                     if let Some(c) = w_change.upgrade() {
-                        c.on_editor_text_changed(card_id, editor_h);
+                        c.on_editor_text_changed(card_id, &text, editor_h);
                     }
                 }),
                 on_draft_timer: Rc::new(move |card_id, text| {
@@ -356,7 +318,7 @@ impl FeedController {
                 }),
                 on_cancel_escape: Rc::new(move || {
                     if let Some(c) = w_cancel.upgrade() {
-                        c.finish_edit(true);
+                        c.collapse_active_card();
                     }
                 }),
             },
@@ -388,60 +350,38 @@ impl FeedController {
         &self.doc_view
     }
 
-    pub fn set_chrome_callback(&self, cb: Box<dyn Fn(usize, bool)>) {
-        self.state.borrow_mut().chrome_callback = Some(Rc::from(cb));
+    pub fn set_chrome_callback(&self, cb: Box<dyn Fn(ChromeState)>) {
+        self.callbacks.borrow_mut().chrome = Some(Rc::from(cb));
     }
 
-    pub fn set_copy_tip_callback(&self, cb: Box<dyn Fn(usize, String)>) {
-        self.state.borrow_mut().copy_tip_callback = Some(Rc::from(cb));
-    }
-
-    pub fn font_size(&self) -> f64 {
-        self.state.borrow().font_size
-    }
-
-    pub fn font_family(&self) -> String {
-        self.state.borrow().font_family.clone()
-    }
-
-    pub fn mounted_cell_for_card(&self, card_id: i64) -> Option<Retained<CardCellView>> {
-        self.state.borrow().mounted_cells.get(&card_id).cloned()
-    }
-
-    fn notify_chrome(&self, count: usize, clear_search: bool) {
-        let cb = self.state.borrow().chrome_callback.clone();
-        if let Some(cb) = cb {
-            cb(count, clear_search);
-        }
-    }
-
-    pub fn get_setting(&self, key: &str) -> Option<String> {
-        self.state.borrow().db.get_setting(key).ok().flatten()
-    }
-
-    pub fn set_setting(&self, key: &str, value: &str) {
-        let _ = self.state.borrow().db.set_setting(key, value);
-    }
-
-    pub fn visible_card_count(&self) -> usize {
-        self.state.borrow().visible_metas.len()
-    }
-
-    pub fn visible_card_ids(&self) -> Vec<i64> {
-        self.state
-            .borrow()
-            .visible_metas
-            .iter()
-            .map(|m| m.id)
-            .collect()
-    }
-
-    pub fn mounted_cell_count(&self) -> usize {
-        self.state.borrow().mounted_cells.len()
+    pub fn set_status_toast_callback(&self, cb: Box<dyn Fn(String)>) {
+        self.callbacks.borrow_mut().status_toast = Some(Rc::from(cb));
     }
 
     pub fn active_card(&self) -> Option<(i64, CardUiState)> {
-        self.state.borrow().active_card
+        self.feed.borrow().active_card()
+    }
+
+    pub fn mounted_cell_count(&self) -> usize {
+        self.mounted_cells.borrow().len()
+    }
+
+    pub fn mounted_cell_for_card(&self, card_id: i64) -> Option<Retained<CardCellView>> {
+        self.mounted_cells.borrow().get(&card_id).cloned()
+    }
+
+    pub fn is_editor_attached(&self) -> bool {
+        unsafe { self.editor().view().superview() }.is_some()
+    }
+
+    pub fn is_editor_attached_to(&self, card_id: i64) -> bool {
+        let Some(cell) = self.mounted_cell_for_card(card_id) else {
+            return false;
+        };
+        let cell_view: &NSView = &cell;
+        let editor = self.editor();
+        unsafe { editor.view().superview() }
+            .is_some_and(|sv| std::ptr::eq(&*sv as *const NSView, cell_view as *const NSView))
     }
 
     fn editor(&self) -> Rc<SharedCardEditor> {
@@ -453,64 +393,242 @@ impl FeedController {
         )
     }
 
-    fn current_feed_width(&self) -> f64 {
-        let clip_w = self.scroll_view.contentView().bounds().size.width;
-        let doc_w = self.doc_view.frame().size.width;
-        if clip_w >= 64.0 {
+    fn read_viewport(&self) -> Viewport {
+        let clip = self.scroll_view.contentView();
+        let vis = clip.documentVisibleRect();
+        let clip_w = clip.bounds().size.width;
+        let width = if clip_w >= 64.0 {
             clip_w.max(320.0)
         } else {
-            doc_w.max(320.0)
+            self.doc_view.frame().size.width.max(320.0)
+        };
+        Viewport {
+            width,
+            top_y: vis.origin.y.max(0.0),
+            height: vis.size.height.max(0.0),
         }
     }
 
-    fn rebuild_indices_and_fenwick(st: &mut FeedState, feed_width: f64) {
-        st.id_to_index.clear();
-        let content_w = card_content_width(feed_width);
-        let (avg_char_w, est_line_h) = estimated_metrics_for_font(st.font_size);
-        let mut heights = Vec::with_capacity(st.visible_metas.len());
-        for (i, meta) in st.visible_metas.iter().enumerate() {
-            st.id_to_index.insert(meta.id, i);
-            heights.push(estimate_collapsed_height(
-                meta.char_count,
-                meta.newline_count,
-                content_w,
-                avg_char_w,
-                est_line_h,
-                CARD_CHROME_HEIGHT,
-            ));
-        }
-        st.fenwick = FenwickTree::from_heights(&heights);
-        st.last_width = feed_width;
+    fn scroll_to_y(&self, target_y: f64) {
+        let clip = self.scroll_view.contentView();
+        let vis_h = clip.documentVisibleRect().size.height;
+        let doc_h = self.doc_view.frame().size.height;
+        let max_y = (doc_h - vis_h).max(0.0);
+        clip.scrollToPoint(NSPoint::new(0.0, target_y.clamp(0.0, max_y)));
+        self.scroll_view.reflectScrolledClipView(&clip);
     }
 
-    fn rebuild_indices_preserving_heights(st: &mut FeedState, heights_by_id: &HashMap<i64, f64>) {
-        st.id_to_index.clear();
-        let mut heights = Vec::with_capacity(st.visible_metas.len());
-        for (i, meta) in st.visible_metas.iter().enumerate() {
-            st.id_to_index.insert(meta.id, i);
-            heights.push(
-                heights_by_id
-                    .get(&meta.id)
-                    .copied()
-                    .unwrap_or(CARD_CHROME_HEIGHT),
-            );
+    fn on_document_width_changed(&self, new_width: f64) {
+        if new_width < 64.0 {
+            return;
         }
-        st.fenwick = FenwickTree::from_heights(&heights);
+        self.sync_viewport();
     }
 
-    fn recycle_all_mounted(&self) {
-        let detached: Vec<Retained<CardCellView>> = {
-            let mut st = self.state.borrow_mut();
-            let cells: Vec<_> = st.mounted_cells.drain().map(|(_, c)| c).collect();
-            for c in &cells {
-                st.recycle_pool.push(c.clone());
+    pub fn sync_viewport(&self) {
+        let Some(_guard) = LayoutGuard::try_enter(&self.in_layout) else {
+            return;
+        };
+        let vp = self.read_viewport();
+        self.feed.borrow_mut().set_viewport(vp);
+        let mut cycle_pass = 0u8;
+        for _ in 0..16 {
+            let plan = self.feed.borrow_mut().pull_viewport_plan();
+            let measured = self.apply_plan(&plan, vp.width);
+            if self.feed.borrow_mut().report_measurements(&measured) {
+                cycle_pass += 1;
+                continue;
             }
-            cells
+            if cycle_pass == 2 && !measured.is_empty() {
+                cycle_pass = 0;
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn apply_plan(&self, plan: &ViewportPlan, feed_width: f64) -> Vec<CardMeasurement> {
+        let detached: Vec<Retained<CardCellView>> = {
+            let mut mounted = self.mounted_cells.borrow_mut();
+            let mut pool = self.recycle_pool.borrow_mut();
+            let mut out = Vec::new();
+            for id in &plan.unmount_ids {
+                if let Some(cell) = mounted.remove(id) {
+                    pool.push(cell.clone());
+                    out.push(cell);
+                }
+            }
+            out
         };
         for cell in detached {
             cell.cancel_timers();
             cell.removeFromSuperview();
         }
+
+        let vis_h = self
+            .scroll_view
+            .contentView()
+            .documentVisibleRect()
+            .size
+            .height;
+        if let Some(msg) = plan.empty_message {
+            let h = vis_h.max(200.0);
+            self.doc_view.setFrameSize(NSSize::new(feed_width, h));
+            self.empty_label.setStringValue(&NSString::from_str(msg));
+            self.empty_label.setFrame(NSRect::new(
+                NSPoint::new(24.0, ((h - 24.0) * 0.5).max(20.0)),
+                NSSize::new((feed_width - 48.0).max(100.0), 24.0),
+            ));
+            self.empty_label.setHidden(false);
+        } else {
+            self.empty_label.setHidden(true);
+            self.doc_view
+                .setFrameSize(NSSize::new(feed_width, plan.document_height.max(vis_h)));
+        }
+
+        if let Some(target_y) = plan.scroll_to_y {
+            self.scroll_to_y(target_y);
+        }
+
+        let width_changed = (feed_width - self.last_layout_width.get()).abs() >= 1.0;
+        let editor_height_dirty = self.editor_height_dirty.replace(false);
+        let palette = self.palette.get();
+        let font_size = self.font_size.get();
+        let font_family = self.font_family.borrow().clone();
+        let editor = self.editor();
+        let mut editor_h = self.last_editor_height.get();
+
+        if plan.editor_session.is_none() {
+            if self.last_editor_generation.replace(None).is_some() {
+                editor.detach();
+                self.last_editor_height.set(24.0);
+                editor_h = 24.0;
+            }
+        } else if let Some(session) = &plan.editor_session
+            && self.last_editor_generation.get() == Some(session.generation)
+            && (width_changed || editor_height_dirty)
+        {
+            let h = editor.layout_for_width(card_content_width(feed_width));
+            self.last_editor_height.set(h);
+            editor_h = h;
+        }
+
+        let search_query = if plan
+            .cards
+            .iter()
+            .any(|c| c.content.as_ref().is_some_and(|ct| ct.body.is_some()))
+        {
+            self.feed.borrow().search_query().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut measured = Vec::new();
+        for card_plan in &plan.cards {
+            let (cell, is_new) = self.acquire_cell(card_plan.card_id);
+            if card_plan.rebind
+                && let Some(content) = &card_plan.content
+            {
+                if let Some(rendered) = &content.body {
+                    let attr = build_markdown_attributed_string(
+                        rendered,
+                        &search_query,
+                        &palette,
+                        font_size,
+                        &font_family,
+                    );
+                    cell.bind(
+                        &content.meta,
+                        content.ui_state,
+                        content.is_deleted_mode,
+                        Some(&attr),
+                        palette,
+                    );
+                } else {
+                    cell.bind(
+                        &content.meta,
+                        content.ui_state,
+                        content.is_deleted_mode,
+                        None,
+                        palette,
+                    );
+                }
+            }
+
+            let is_editor_card = plan
+                .editor_session
+                .as_ref()
+                .is_some_and(|s| s.card_id == card_plan.card_id);
+            let mut attached_now = false;
+            if let Some(session) = &plan.editor_session
+                && session.card_id == card_plan.card_id
+                && self.last_editor_generation.get() != Some(session.generation)
+            {
+                let h = editor.bind(
+                    session.card_id,
+                    &session.text,
+                    card_content_width(feed_width),
+                    &palette,
+                    font_size,
+                    &font_family,
+                );
+                cell.attach_editor(&editor);
+                self.last_editor_generation.set(Some(session.generation));
+                self.last_editor_height.set(h);
+                editor_h = h;
+                attached_now = true;
+            }
+
+            let needs_layout = is_new
+                || card_plan.rebind
+                || width_changed
+                || (is_editor_card && (editor_height_dirty || attached_now));
+            if needs_layout {
+                let ed_h_arg = if is_editor_card {
+                    Some(editor_h)
+                } else {
+                    None
+                };
+                let (measured_h, overflowed) = cell.layout_for_width(feed_width, ed_h_arg);
+                cell.setFrame(NSRect::new(
+                    NSPoint::new(0.0, card_plan.y),
+                    NSSize::new(feed_width, measured_h),
+                ));
+                measured.push(CardMeasurement {
+                    card_id: card_plan.card_id,
+                    height: measured_h,
+                    overflowed_10_lines: overflowed,
+                });
+            } else {
+                cell.setFrame(NSRect::new(
+                    NSPoint::new(0.0, card_plan.y),
+                    NSSize::new(feed_width, card_plan.height),
+                ));
+            }
+        }
+        self.last_layout_width.set(feed_width);
+
+        if let Some(focus) = plan.focus
+            && let Some(win) = self.doc_view.window()
+        {
+            match focus {
+                FocusTarget::Feed => {
+                    let _ = win.makeFirstResponder(Some(&self.doc_view));
+                }
+                FocusTarget::Editor => {
+                    let _ = win.makeFirstResponder(Some(editor.view()));
+                }
+            }
+        }
+
+        if let Some(chrome) = plan.chrome {
+            let cb = self.callbacks.borrow().chrome.clone();
+            if let Some(cb) = cb {
+                cb(chrome);
+            }
+        }
+
+        measured
     }
 
     fn create_card_cell(&self, palette: ThemePalette) -> Retained<CardCellView> {
@@ -518,6 +636,7 @@ impl FeedController {
         let w_toggle = self.self_weak.borrow().clone();
         let w_copy = self.self_weak.borrow().clone();
         let w_delete = self.self_weak.borrow().clone();
+        let w_restore_deleted = self.self_weak.borrow().clone();
         let w_vers = self.self_weak.borrow().clone();
         let w_restore = self.self_weak.borrow().clone();
 
@@ -527,22 +646,27 @@ impl FeedController {
             CardActionCallbacks {
                 on_body_click: Rc::new(move |card_id| {
                     if let Some(c) = w_body.upgrade() {
-                        c.on_card_body_click(card_id);
+                        c.click_card_body(card_id);
                     }
                 }),
                 on_toggle_expand: Rc::new(move |card_id| {
                     if let Some(c) = w_toggle.upgrade() {
-                        c.on_card_toggle_expand(card_id);
+                        c.toggle_card_expand(card_id);
                     }
                 }),
                 on_copy: Rc::new(move |card_id| {
                     if let Some(c) = w_copy.upgrade() {
-                        c.on_card_copy(card_id);
+                        let _ = c.copy_card(card_id);
                     }
                 }),
                 on_delete: Rc::new(move |card_id| {
                     if let Some(c) = w_delete.upgrade() {
                         c.confirm_and_soft_delete(card_id);
+                    }
+                }),
+                on_restore_deleted: Rc::new(move |card_id| {
+                    if let Some(c) = w_restore_deleted.upgrade() {
+                        c.restore_deleted_card(card_id);
                     }
                 }),
                 on_request_versions: Rc::new(move |card_id| {
@@ -561,860 +685,181 @@ impl FeedController {
     }
 
     fn acquire_cell(&self, card_id: i64) -> (Retained<CardCellView>, bool) {
-        let existing = self.state.borrow().mounted_cells.get(&card_id).cloned();
-        if let Some(cell) = existing {
-            return (cell, false);
+        if let Some(existing) = self.mounted_cells.borrow().get(&card_id).cloned() {
+            return (existing, false);
         }
-        let (cell, palette) = {
-            let mut st = self.state.borrow_mut();
-            let recycled = st.recycle_pool.pop();
-            (recycled, st.palette)
-        };
-        let cell = cell.unwrap_or_else(|| self.create_card_cell(palette));
-        self.state
+        let recycled = self.recycle_pool.borrow_mut().pop();
+        let cell = recycled.unwrap_or_else(|| self.create_card_cell(self.palette.get()));
+        self.mounted_cells
             .borrow_mut()
-            .mounted_cells
             .insert(card_id, cell.clone());
         self.doc_view.addSubview(&cell);
         (cell, true)
     }
 
+    fn flush_editor_buffer_if_editing(&self) {
+        if matches!(
+            self.feed.borrow().active_card(),
+            Some((_, CardUiState::ExpandedEdit))
+        ) {
+            let text = self.editor().current_text();
+            self.feed.borrow_mut().update_edit_buffer(&text);
+        }
+    }
+
+    fn on_editor_text_changed(&self, card_id: i64, text: &str, editor_h: f64) {
+        if self.feed.borrow().active_card() != Some((card_id, CardUiState::ExpandedEdit)) {
+            return;
+        }
+        self.feed.borrow_mut().update_edit_buffer(text);
+        if (editor_h - self.last_editor_height.get()).abs() > 0.5 {
+            self.last_editor_height.set(editor_h);
+            self.editor_height_dirty.set(true);
+            self.sync_viewport();
+        }
+    }
+
+    fn on_editor_draft_save(&self, card_id: i64, text: &str) {
+        if self.feed.borrow().active_card() != Some((card_id, CardUiState::ExpandedEdit)) {
+            return;
+        }
+        self.feed.borrow_mut().update_edit_buffer(text);
+        if let Err(e) = self.feed.borrow_mut().save_draft() {
+            eprintln!("ropad: failed to save draft for card {card_id}: {e}");
+        }
+    }
+
     pub fn reload_from_db(&self, scroll_to_bottom: bool) {
-        let feed_width = self.current_feed_width();
-        self.recycle_all_mounted();
-        let count = {
-            let mut st = self.state.borrow_mut();
-            st.active_card = None;
-            st.search_query.clear();
-            st.preview_cache.clear();
-            st.rendered_cache.clear();
-            let loaded = st.db.load_visible_metas().unwrap_or_default();
-            st.all_metas = loaded.clone();
-            st.visible_metas = loaded;
-            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-            st.visible_metas.len()
-        };
-        self.editor().detach();
-        self.notify_chrome(count, false);
-        self.update_visible_cells(true);
+        if let Err(e) = self.feed.borrow_mut().reload() {
+            eprintln!("ropad: failed to reload feed: {e}");
+            return;
+        }
         if scroll_to_bottom {
-            self.scroll_to_bottom();
+            self.feed.borrow_mut().scroll_to_bottom();
         }
+        self.sync_viewport();
     }
 
-    pub fn scroll_to_bottom(&self) {
-        let clip = self.scroll_view.contentView();
-        let vis_h = clip.documentVisibleRect().size.height;
-        let feed_w = self.current_feed_width();
-        // Converge in up to 3 passes so TextKit-measured bottom cards are scrolled cleanly to their true bottom
-        for _ in 0..3 {
-            let total_before = {
-                let st = self.state.borrow();
-                (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING).max(vis_h)
-            };
-            self.doc_view.setFrameSize(NSSize::new(feed_w, total_before));
-            let target_y = (total_before - vis_h).max(0.0);
-            clip.scrollToPoint(NSPoint::new(0.0, target_y));
-            self.scroll_view.reflectScrolledClipView(&clip);
-            self.update_visible_cells(false);
-
-            let total_after = {
-                let st = self.state.borrow();
-                (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING).max(vis_h)
-            };
-            if (total_after - total_before).abs() <= 0.5 {
-                let final_y = (total_after - vis_h).max(0.0);
-                if (clip.documentVisibleRect().origin.y - final_y).abs() > 0.5 {
-                    clip.scrollToPoint(NSPoint::new(0.0, final_y));
-                    self.scroll_view.reflectScrolledClipView(&clip);
-                }
-                break;
+    pub fn toggle_recycle_bin(&self) -> FeedMode {
+        self.flush_editor_buffer_if_editing();
+        let res = self.feed.borrow_mut().toggle_recycle_bin();
+        match res {
+            Ok(mode) => {
+                self.sync_viewport();
+                mode
+            }
+            Err(e) => {
+                eprintln!("ropad: failed to toggle recycle bin: {e}");
+                self.feed.borrow().mode()
             }
         }
     }
 
-    fn scroll_to_y(&self, target_y: f64) {
-        let clip = self.scroll_view.contentView();
-        let vis_h = clip.documentVisibleRect().size.height;
-        let doc_h = self.doc_view.frame().size.height;
-        let max_y = (doc_h - vis_h).max(0.0);
-        let clamped = target_y.clamp(0.0, max_y);
-        clip.scrollToPoint(NSPoint::new(0.0, clamped));
-        self.scroll_view.reflectScrolledClipView(&clip);
-    }
-
-    fn on_clip_bounds_changed(&self) {
-        let clip_w = self.scroll_view.contentView().bounds().size.width;
-        let last_w = self.state.borrow().last_width;
-        if clip_w >= 64.0 && (clip_w - last_w).abs() >= 1.0 {
-            self.on_document_width_changed(clip_w);
-        } else {
-            self.update_visible_cells(false);
-        }
-    }
-
-    fn on_document_width_changed(&self, new_width: f64) {
-        if new_width < 64.0 {
+    pub fn click_card_body(&self, card_id: i64) {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().click_card_body(card_id) {
+            eprintln!("ropad: failed to handle card body click for {card_id}: {e}");
             return;
         }
-        let Some(_guard) = LayoutGuard::try_enter(&self.in_layout) else {
-            return;
-        };
-
-        let last_w = self.state.borrow().last_width;
-        if (new_width - last_w).abs() < 1.0 {
-            return;
-        }
-
-        let vis_rect = self.scroll_view.contentView().documentVisibleRect();
-        let anchor = {
-            let st = self.state.borrow();
-            if st.visible_metas.is_empty() {
-                None
-            } else {
-                let top_y = (vis_rect.origin.y - TOP_PADDING).max(0.0);
-                let idx = st.fenwick.index_at_y(top_y);
-                let offset = vis_rect.origin.y - (TOP_PADDING + st.fenwick.prefix_sum(idx));
-                Some((idx, offset))
-            }
-        };
-
-        let pinned_active = {
-            let mut st = self.state.borrow_mut();
-            Self::rebuild_indices_and_fenwick(&mut st, new_width);
-            st.active_card.and_then(|(id, ui_state)| {
-                let idx = *st.id_to_index.get(&id)?;
-                let cell = st.mounted_cells.get(&id)?.clone();
-                Some((idx, ui_state, cell))
-            })
-        };
-
-        // Re-layout pinned active card even if currently off-screen so its Fenwick height stays exact
-        if let Some((idx, ui_state, cell)) = pinned_active {
-            let editor_ref = if ui_state == CardUiState::ExpandedEdit {
-                Some(self.editor())
-            } else {
-                None
-            };
-            let (h, _) = cell.layout_for_width(new_width, editor_ref.as_deref());
-            self.state.borrow_mut().fenwick.update_to(idx, h);
-        }
-
-        let doc_h = {
-            let st = self.state.borrow();
-            (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING).max(vis_rect.size.height)
-        };
-        self.doc_view.setFrameSize(NSSize::new(new_width, doc_h));
-
-        if let Some((anchor_idx, anchor_offset)) = anchor {
-            let new_y = {
-                let st = self.state.borrow();
-                TOP_PADDING + st.fenwick.prefix_sum(anchor_idx) + anchor_offset
-            };
-            self.scroll_to_y(new_y);
-        }
-
-        drop(_guard);
-        self.update_visible_cells(true);
-
-        if let Some((anchor_idx, anchor_offset)) = anchor {
-            let new_y = {
-                let st = self.state.borrow();
-                TOP_PADDING + st.fenwick.prefix_sum(anchor_idx) + anchor_offset
-            };
-            let _g = LayoutGuard::try_enter(&self.in_layout);
-            self.scroll_to_y(new_y);
-            drop(_g);
-            self.update_visible_cells(false);
-        }
+        self.sync_viewport();
     }
 
-    pub fn update_visible_cells(&self, force_rebind: bool) {
-        let Some(_guard) = LayoutGuard::try_enter(&self.in_layout) else {
-            return;
-        };
-
-        let vis_rect = self.scroll_view.contentView().documentVisibleRect();
-        let feed_width = self.current_feed_width();
-
-        let is_empty = self.state.borrow().visible_metas.is_empty();
-        if is_empty {
-            let detached: Vec<Retained<CardCellView>> = {
-                let mut st = self.state.borrow_mut();
-                let cells: Vec<_> = st.mounted_cells.drain().map(|(_, c)| c).collect();
-                for c in &cells {
-                    st.recycle_pool.push(c.clone());
-                }
-                cells
-            };
-            for cell in detached {
-                cell.cancel_timers();
-                cell.removeFromSuperview();
-            }
-            let h = vis_rect.size.height.max(200.0);
-            self.doc_view.setFrameSize(NSSize::new(feed_width, h));
-            self.empty_label.setFrame(NSRect::new(
-                NSPoint::new(24.0, ((h - 24.0) * 0.5).max(20.0)),
-                NSSize::new((feed_width - 48.0).max(100.0), 24.0),
-            ));
-            self.empty_label.setHidden(false);
+    fn toggle_card_expand(&self, card_id: i64) {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().toggle_card_expand(card_id) {
+            eprintln!("ropad: failed to toggle expand for card {card_id}: {e}");
             return;
         }
-        self.empty_label.setHidden(true);
-
-        // Capture top-visible card anchor before TextKit height refinement during normal scrolling
-        let scroll_anchor_before = if !force_rebind {
-            let st = self.state.borrow();
-            let top_y = (vis_rect.origin.y - TOP_PADDING).max(0.0);
-            let idx = st.fenwick.index_at_y(top_y);
-            Some((idx, st.fenwick.prefix_sum(idx)))
-        } else {
-            None
-        };
-
-        // Run up to 2 coverage passes in case TextKit height shrinkage pulls additional cards into viewport
-        for pass in 0..2 {
-            let pass_force = force_rebind && pass == 0;
-            // 1. Compute visible index range [first_idx..=last_idx] + pinned active card
-            let (first_idx, last_idx, active_card, to_recycle, missing_preview_ids) = {
-                let mut st = self.state.borrow_mut();
-                let count = st.visible_metas.len();
-                let min_y = (vis_rect.origin.y - TOP_PADDING - OVERSCAN_PX).max(0.0);
-                let max_y =
-                    (vis_rect.origin.y + vis_rect.size.height - TOP_PADDING + OVERSCAN_PX).max(0.0);
-                let first = st.fenwick.index_at_y(min_y);
-                let last = st.fenwick.index_at_y(max_y).min(count - 1);
-
-                let active = st.active_card;
-                let pinned_id = active.map(|(id, _)| id);
-
-                let mut wanted: HashSet<i64> = HashSet::with_capacity((last - first + 2).min(64));
-                for m in &st.visible_metas[first..=last] {
-                    wanted.insert(m.id);
-                }
-                if let Some(pid) = pinned_id
-                    && st.id_to_index.contains_key(&pid)
-                {
-                    wanted.insert(pid);
-                }
-
-                let stale_ids: Vec<i64> = st
-                    .mounted_cells
-                    .keys()
-                    .copied()
-                    .filter(|id| !wanted.contains(id))
-                    .collect();
-                let mut recycled = Vec::with_capacity(stale_ids.len());
-                for id in stale_ids {
-                    if let Some(cell) = st.mounted_cells.remove(&id) {
-                        st.recycle_pool.push(cell.clone());
-                        recycled.push(cell);
-                    }
-                }
-
-                let mut missing = Vec::new();
-                for idx in first..=last {
-                    let card_id = st.visible_metas[idx].id;
-                    if Some(card_id) == pinned_id {
-                        continue;
-                    }
-                    if st.preview_cache.get(card_id).is_none() {
-                        missing.push(card_id);
-                    }
-                }
-
-                (first, last, active, recycled, missing)
-            };
-
-            for cell in to_recycle {
-                cell.cancel_timers();
-                cell.removeFromSuperview();
-            }
-
-            // 2. Batch-load missing preview_head entries from SQLite
-            if !missing_preview_ids.is_empty() {
-                let loaded = self
-                    .state
-                    .borrow()
-                    .db
-                    .load_preview_heads(&missing_preview_ids)
-                    .unwrap_or_default();
-                let mut st = self.state.borrow_mut();
-                for (id, head) in loaded {
-                    st.preview_cache.insert(id, head);
-                }
-            }
-
-            // 3. Collect cards to mount/layout (visible slice + pinned active card if outside slice)
-            let mut indices_to_process: Vec<usize> = (first_idx..=last_idx).collect();
-            if pass == 0
-                && let Some((pid, _)) = active_card
-                && let Some(&pidx) = self.state.borrow().id_to_index.get(&pid)
-                && (pidx < first_idx || pidx > last_idx)
-            {
-                indices_to_process.push(pidx);
-            }
-
-            let editor = self.editor();
-            for idx in indices_to_process {
-                let (meta, ui_state, palette, font_size, font_family, query) = {
-                    let st = self.state.borrow();
-                    let Some(meta) = st.visible_metas.get(idx).cloned() else {
-                        continue;
-                    };
-                    let ui_state = match st.active_card {
-                        Some((aid, s)) if aid == meta.id => s,
-                        _ => CardUiState::CollapsedView,
-                    };
-                    (
-                        meta,
-                        ui_state,
-                        st.palette,
-                        st.font_size,
-                        st.font_family.clone(),
-                        st.search_query.clone(),
-                    )
-                };
-
-                let (cell, newly_mounted) = self.acquire_cell(meta.id);
-                if !newly_mounted && !pass_force {
-                    continue;
-                }
-
-                match ui_state {
-                    CardUiState::CollapsedView => {
-                        let preview_arc: Arc<String> = {
-                            let mut st = self.state.borrow_mut();
-                            if let Some(p) = st.preview_cache.get(meta.id) {
-                                p
-                            } else {
-                                let full = st.db.load_full_content(meta.id).unwrap_or_default();
-                                st.preview_cache.insert(meta.id, full)
-                            }
-                        };
-                        let rendered_arc: Arc<RenderedMarkdown> = {
-                            let mut st = self.state.borrow_mut();
-                            if let Some(r) = st.rendered_cache.get(meta.id) {
-                                r
-                            } else {
-                                let r = render_markdown(&preview_arc);
-                                st.rendered_cache.insert(meta.id, r)
-                            }
-                        };
-                        let attr = build_markdown_attributed_string(
-                            &rendered_arc,
-                            &query,
-                            &palette,
-                            font_size,
-                            &font_family,
-                        );
-                        cell.bind(&meta, CardUiState::CollapsedView, Some(&attr), palette);
-                        let (mut measured_h, overflowed) = cell.layout_for_width(feed_width, None);
-
-                        if needs_full_content_for_collapsed_preview(
-                            meta.char_count,
-                            &preview_arc,
-                            overflowed,
-                        ) {
-                            let full = self
-                                .state
-                                .borrow()
-                                .db
-                                .load_full_content(meta.id)
-                                .unwrap_or_default();
-                            let rendered_full = render_markdown(&full);
-                            let attr_full = build_markdown_attributed_string(
-                                &rendered_full,
-                                &query,
-                                &palette,
-                                font_size,
-                                &font_family,
-                            );
-                            {
-                                let mut st = self.state.borrow_mut();
-                                st.preview_cache.insert(meta.id, full);
-                                st.rendered_cache.insert(meta.id, rendered_full);
-                            }
-                            cell.bind(&meta, CardUiState::CollapsedView, Some(&attr_full), palette);
-                            let (h2, _) = cell.layout_for_width(feed_width, None);
-                            measured_h = h2;
-                        }
-
-                        let mut st = self.state.borrow_mut();
-                        if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
-                            st.fenwick.update_to(idx, measured_h);
-                        }
-                    }
-                    CardUiState::ExpandedView => {
-                        let full = self
-                            .state
-                            .borrow()
-                            .db
-                            .load_full_content(meta.id)
-                            .unwrap_or_default();
-                        let rendered_full = render_markdown(&full);
-                        let attr = build_markdown_attributed_string(
-                            &rendered_full,
-                            &query,
-                            &palette,
-                            font_size,
-                            &font_family,
-                        );
-                        cell.bind(&meta, CardUiState::ExpandedView, Some(&attr), palette);
-                        let (measured_h, _) = cell.layout_for_width(feed_width, None);
-                        let mut st = self.state.borrow_mut();
-                        if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
-                            st.fenwick.update_to(idx, measured_h);
-                        }
-                    }
-                    CardUiState::ExpandedEdit => {
-                        cell.bind(&meta, CardUiState::ExpandedEdit, None, palette);
-                        let (measured_h, _) = cell.layout_for_width(feed_width, Some(&editor));
-                        let mut st = self.state.borrow_mut();
-                        if (measured_h - st.fenwick.height_at(idx)).abs() > 0.5 {
-                            st.fenwick.update_to(idx, measured_h);
-                        }
-                    }
-                }
-            }
-
-            let needs_more_coverage = {
-                let st = self.state.borrow();
-                let count = st.visible_metas.len();
-                let max_y =
-                    (vis_rect.origin.y + vis_rect.size.height - TOP_PADDING + OVERSCAN_PX).max(0.0);
-                let new_last = st.fenwick.index_at_y(max_y).min(count - 1);
-                new_last > last_idx
-            };
-            if !needs_more_coverage {
-                break;
-            }
-        }
-
-        // 4. Sync document height and position every mounted cell
-        let (doc_h, frames_to_apply): (f64, Vec<(Retained<CardCellView>, NSRect)>) = {
-            let st = self.state.borrow();
-            let total_h = (TOP_PADDING + st.fenwick.total() + BOTTOM_PADDING)
-                .max(vis_rect.size.height.max(200.0));
-            let mut frames = Vec::with_capacity(st.mounted_cells.len());
-            for (&id, cell) in &st.mounted_cells {
-                if let Some(&idx) = st.id_to_index.get(&id) {
-                    let y = TOP_PADDING + st.fenwick.prefix_sum(idx);
-                    let h = st.fenwick.height_at(idx);
-                    frames.push((
-                        cell.clone(),
-                        NSRect::new(NSPoint::new(0.0, y), NSSize::new(feed_width, h)),
-                    ));
-                }
-            }
-            (total_h, frames)
-        };
-
-        let cur_doc = self.doc_view.frame().size;
-        if (cur_doc.width - feed_width).abs() > 0.5 || (cur_doc.height - doc_h).abs() > 0.5 {
-            self.doc_view.setFrameSize(NSSize::new(feed_width, doc_h));
-        }
-        for (cell, rect) in frames_to_apply {
-            cell.setFrame(rect);
-        }
-
-        // Compensate scroll offset if off-screen cards above the top visible card changed height
-        if let Some((anchor_idx, prefix_before)) = scroll_anchor_before {
-            let prefix_after = self.state.borrow().fenwick.prefix_sum(anchor_idx);
-            let delta = prefix_after - prefix_before;
-            if delta.abs() > 0.5 {
-                self.scroll_to_y(vis_rect.origin.y + delta);
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 3-State Card Machine, Editing, Search, Paste, Restore & Soft-Delete
-    // -----------------------------------------------------------------------
-
-    fn on_card_body_click(&self, card_id: i64) {
-        let current_active = self.state.borrow().active_card;
-        match current_active {
-            Some((aid, CardUiState::ExpandedEdit)) if aid == card_id => return,
-            Some((aid, CardUiState::ExpandedView)) if aid == card_id => {
-                self.enter_edit_for_card(card_id);
-                return;
-            }
-            _ => {}
-        }
-
-        let overflowed = self
-            .state
-            .borrow()
-            .mounted_cells
-            .get(&card_id)
-            .map(|c| c.overflowed_10_lines())
-            .unwrap_or(false);
-
-        // Anchor to clicked card's viewport offset before collapsing any other active card
-        let vis_top_before = self.scroll_view.contentView().documentVisibleRect().origin.y;
-        let rel_y_before = self.card_top_y(card_id).map(|y| y - vis_top_before);
-
-        if current_active.is_some() {
-            self.collapse_active_card(false);
-            if let (Some(rel_y), Some(new_card_y)) = (rel_y_before, self.card_top_y(card_id)) {
-                self.scroll_to_y(new_card_y - rel_y);
-            }
-        }
-
-        if overflowed {
-            self.enter_expanded_view(card_id);
-        } else {
-            self.enter_edit_for_card(card_id);
-        }
-    }
-
-    fn on_card_toggle_expand(&self, card_id: i64) {
-        let current_active = self.state.borrow().active_card;
-        match current_active {
-            Some((aid, CardUiState::ExpandedEdit)) if aid == card_id => {
-                self.finish_edit(true);
-            }
-            Some((aid, CardUiState::ExpandedView)) if aid == card_id => {
-                self.collapse_active_card(true);
-            }
-            _ => {
-                let vis_top_before = self.scroll_view.contentView().documentVisibleRect().origin.y;
-                let rel_y_before = self.card_top_y(card_id).map(|y| y - vis_top_before);
-
-                if current_active.is_some() {
-                    self.collapse_active_card(false);
-                    if let (Some(rel_y), Some(new_card_y)) = (rel_y_before, self.card_top_y(card_id))
-                    {
-                        self.scroll_to_y(new_card_y - rel_y);
-                    }
-                }
-                self.enter_expanded_view(card_id);
-            }
-        }
-    }
-
-    fn card_top_y(&self, card_id: i64) -> Option<f64> {
-        let st = self.state.borrow();
-        let &idx = st.id_to_index.get(&card_id)?;
-        Some(TOP_PADDING + st.fenwick.prefix_sum(idx))
-    }
-
-    fn enter_expanded_view(&self, card_id: i64) {
-        self.state.borrow_mut().active_card = Some((card_id, CardUiState::ExpandedView));
-        self.update_visible_cells(true);
-        if let Some(win) = self.doc_view.window() {
-            let _ = win.makeFirstResponder(Some(&self.doc_view));
-        }
-    }
-
-    pub fn enter_edit_for_card(&self, card_id: i64) {
-        let current_active = self.state.borrow().active_card;
-        if let Some((aid, CardUiState::ExpandedEdit)) = current_active {
-            if aid == card_id {
-                return;
-            }
-            self.finish_edit(false);
-        }
-
-        let (full_text, palette, font_size, font_family) = {
-            let st = self.state.borrow();
-            let text = st.db.load_full_content(card_id).unwrap_or_default();
-            (text, st.palette, st.font_size, st.font_family.clone())
-        };
-
-        let feed_width = self.current_feed_width();
-        let editor = self.editor();
-        let _ = editor.bind(
-            card_id,
-            &full_text,
-            card_content_width(feed_width),
-            &palette,
-            font_size,
-            &font_family,
-        );
-
-        self.state.borrow_mut().active_card = Some((card_id, CardUiState::ExpandedEdit));
-        self.update_visible_cells(true);
-        editor.clear_undo_history();
-
-        if let Some(win) = self.doc_view.window() {
-            let _ = win.makeFirstResponder(Some(editor.view()));
-        }
-    }
-
-    fn on_editor_text_changed(&self, card_id: i64, editor_h: f64) {
-        let feed_width = self.current_feed_width();
-        let new_card_h = CARD_CHROME_HEIGHT + editor_h;
-        let updated = {
-            let mut st = self.state.borrow_mut();
-            if st.active_card != Some((card_id, CardUiState::ExpandedEdit)) {
-                return;
-            }
-            if let Some(&idx) = st.id_to_index.get(&card_id) {
-                st.fenwick.update_to(idx, new_card_h);
-                true
-            } else {
-                false
-            }
-        };
-        if updated {
-            let cell_opt = self.state.borrow().mounted_cells.get(&card_id).cloned();
-            if let Some(cell) = cell_opt {
-                let editor = self.editor();
-                let _ = cell.layout_for_width(feed_width, Some(&editor));
-            }
-            self.update_visible_cells(false);
-        }
-    }
-
-    fn on_editor_draft_save(&self, card_id: i64, draft: &str) {
-        let _ = self.state.borrow().db.save_draft(card_id, draft);
+        self.sync_viewport();
     }
 
     pub fn save_active_edit_version(&self) {
-        let active = self.state.borrow().active_card;
-        let Some((card_id, CardUiState::ExpandedEdit)) = active else {
+        if !matches!(
+            self.feed.borrow().active_card(),
+            Some((_, CardUiState::ExpandedEdit))
+        ) {
             return;
-        };
+        }
         let editor = self.editor();
         editor.cancel_draft_timer();
-        let live_text = editor.current_text();
-
-        let outcome = {
-            let mut st = self.state.borrow_mut();
-            match st.db.finish_edit(card_id, &live_text, now_ms()) {
-                Ok(fin) => {
-                    if let Some(&idx) = st.id_to_index.get(&card_id) {
-                        st.visible_metas[idx] = fin.meta.clone();
-                    }
-                    if let Some(slot) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
-                        *slot = fin.meta.clone();
-                    }
-                    st.preview_cache.remove(card_id);
-                    st.rendered_cache.remove(card_id);
-                    Some(fin)
-                }
-                Err(e) => {
-                    eprintln!("ropad: failed to save card {card_id}: {e}");
-                    None
-                }
-            }
-        };
-        if outcome.is_some() {
-            self.update_visible_cells(true);
-        }
-    }
-
-    pub fn finish_edit(&self, restore_feed_focus: bool) {
-        let active = self.state.borrow().active_card;
-        let Some((card_id, CardUiState::ExpandedEdit)) = active else {
-            if restore_feed_focus
-                && let Some(win) = self.doc_view.window()
-            {
-                let _ = win.makeFirstResponder(Some(&self.doc_view));
-            }
+        let text = editor.current_text();
+        self.feed.borrow_mut().update_edit_buffer(&text);
+        if let Err(e) = self.feed.borrow_mut().save_version() {
+            eprintln!("ropad: failed to save card version: {e}");
             return;
-        };
-
-        let editor = self.editor();
-        let vis_top = self.scroll_view.contentView().documentVisibleRect().origin.y;
-        let card_top_before = self.card_top_y(card_id);
-        let live_text = editor.current_text();
-
-        // Commit SQLite transaction BEFORE detaching editor so I/O failures never discard live text
-        let (version_created, active_query) = {
-            let mut st = self.state.borrow_mut();
-            let fin = match st.db.finish_edit(card_id, &live_text, now_ms()) {
-                Ok(fin) => fin,
-                Err(e) => {
-                    eprintln!("ropad: failed to save card {card_id}: {e}");
-                    return;
-                }
-            };
-            if let Some(&idx) = st.id_to_index.get(&card_id) {
-                st.visible_metas[idx] = fin.meta.clone();
-            }
-            if let Some(slot) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
-                *slot = fin.meta;
-            }
-            st.preview_cache.remove(card_id);
-            st.rendered_cache.remove(card_id);
-            st.active_card = None;
-            (fin.version_created, st.search_query.clone())
-        };
-
-        editor.cancel_draft_timer();
-        editor.detach();
-
-        if version_created && !active_query.trim().is_empty() {
-            self.refresh_active_search_results();
-        } else {
-            self.update_visible_cells(true);
-            // If collapsing a tall card whose top was scrolled above viewport, scroll back to its top
-            if let Some(top_y) = card_top_before
-                && top_y < vis_top
-                && let Some(new_top) = self.card_top_y(card_id)
-            {
-                self.scroll_to_y((new_top - TOP_PADDING).max(0.0));
-                self.update_visible_cells(false);
-            }
         }
-
-        if restore_feed_focus
-            && let Some(win) = self.doc_view.window()
-        {
-            let _ = win.makeFirstResponder(Some(&self.doc_view));
-        }
+        self.sync_viewport();
     }
 
-    pub fn collapse_active_card(&self, restore_feed_focus: bool) {
-        let active = self.state.borrow().active_card;
-        match active {
-            Some((_, CardUiState::ExpandedEdit)) => {
-                self.finish_edit(restore_feed_focus);
-            }
-            Some((card_id, CardUiState::ExpandedView)) => {
-                let vis_top = self.scroll_view.contentView().documentVisibleRect().origin.y;
-                let card_top_before = self.card_top_y(card_id);
-
-                self.state.borrow_mut().active_card = None;
-                self.update_visible_cells(true);
-
-                if let Some(top_y) = card_top_before
-                    && top_y < vis_top
-                    && let Some(new_top) = self.card_top_y(card_id)
-                {
-                    self.scroll_to_y((new_top - TOP_PADDING).max(0.0));
-                    self.update_visible_cells(false);
-                }
-
-                if restore_feed_focus
-                    && let Some(win) = self.doc_view.window()
-                {
-                    let _ = win.makeFirstResponder(Some(&self.doc_view));
-                }
-            }
-            None | Some((_, CardUiState::CollapsedView)) => {
-                if restore_feed_focus
-                    && let Some(win) = self.doc_view.window()
-                {
-                    let _ = win.makeFirstResponder(Some(&self.doc_view));
-                }
-            }
+    pub fn collapse_active_card(&self) {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().collapse_active_card() {
+            eprintln!("ropad: failed to collapse active card: {e}");
+            return;
         }
+        self.sync_viewport();
     }
 
-    pub fn copy_card(&self, card_id: i64) -> usize {
-        self.on_card_copy(card_id)
+    pub fn handle_escape(&self) {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().escape() {
+            eprintln!("ropad: failed to handle escape: {e}");
+            return;
+        }
+        self.sync_viewport();
     }
 
-    fn on_card_copy(&self, card_id: i64) -> usize {
-        let active = self.state.borrow().active_card;
-        let text = if active == Some((card_id, CardUiState::ExpandedEdit)) {
-            self.editor().current_text()
-        } else {
-            let mut st = self.state.borrow_mut();
-            let small_enough = st
-                .id_to_index
-                .get(&card_id)
-                .and_then(|&idx| st.visible_metas.get(idx))
-                .map(|m| m.char_count <= PREVIEW_HEAD_CHARS)
-                .unwrap_or(false);
-            if small_enough
-                && let Some(cached) = st.preview_cache.get(card_id)
-            {
-                (*cached).clone()
-            } else {
-                st.db.load_full_content(card_id).unwrap_or_default()
+    pub fn copy_card(&self, card_id: i64) -> Option<CopiedCard> {
+        self.flush_editor_buffer_if_editing();
+        let res = self.feed.borrow_mut().copy_card(card_id);
+        match res {
+            Ok(copied) => {
+                let pb = NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                let ns = NSString::from_str(&copied.text);
+                let _ = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
+                self.sync_viewport();
+                if let Some(cell) = self.mounted_cell_for_card(card_id) {
+                    cell.flash_copied_icon();
+                }
+                let cb = self.callbacks.borrow().status_toast.clone();
+                if let Some(cb) = cb {
+                    cb(copied.toast.text.clone());
+                }
+                Some(copied)
             }
-        };
-
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        let ns = NSString::from_str(&text);
-        let _ = pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
-
-        let (copy_count, order_changed) = {
-            let mut st = self.state.borrow_mut();
-            let copy_count = st.db.increment_copy_count(card_id).unwrap_or(1);
-            if let Some(m) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
-                m.copy_count = copy_count;
+            Err(e) => {
+                eprintln!("ropad: failed to copy card {card_id}: {e}");
+                None
             }
-            if let Some(&idx) = st.id_to_index.get(&card_id)
-                && let Some(m) = st.visible_metas.get_mut(idx)
-            {
-                m.copy_count = copy_count;
-            }
-            st.all_metas.sort_by_key(card_sort_key);
-
-            let order_changed = !st.visible_metas.is_sorted_by_key(card_sort_key);
-            if order_changed {
-                let heights_by_id: HashMap<i64, f64> = st
-                    .visible_metas
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (m.id, st.fenwick.height_at(i)))
-                    .collect();
-                st.visible_metas.sort_by_key(card_sort_key);
-                Self::rebuild_indices_preserving_heights(&mut st, &heights_by_id);
-            }
-            (copy_count, order_changed)
-        };
-
-        if order_changed {
-            self.update_visible_cells(true);
         }
-
-        if let Some(cell) = self.state.borrow().mounted_cells.get(&card_id).cloned() {
-            cell.flash_copied_icon();
-        }
-
-        let (char_count, tip_text) = format_copy_tip(&text, copy_count);
-        let tip_cb = self.state.borrow().copy_tip_callback.clone();
-        if let Some(cb) = tip_cb {
-            cb(char_count, tip_text);
-        }
-        char_count
     }
 
     fn list_versions_for_card(&self, card_id: i64) -> Vec<CardVersion> {
-        self.state
-            .borrow()
-            .db
-            .list_versions(card_id)
-            .unwrap_or_default()
-    }
-
-    fn restore_card_version(&self, card_id: i64, version_num: i64) {
-        self.collapse_active_card(true);
-        let (restored_ok, active_query) = {
-            let mut st = self.state.borrow_mut();
-            let res = st.db.restore_version(card_id, version_num, now_ms()).ok();
-            if let Some(ref meta) = res {
-                if let Some(&idx) = st.id_to_index.get(&card_id) {
-                    st.visible_metas[idx] = meta.clone();
-                }
-                if let Some(slot) = st.all_metas.iter_mut().find(|m| m.id == card_id) {
-                    *slot = meta.clone();
-                }
-                st.preview_cache.remove(card_id);
-                st.rendered_cache.remove(card_id);
-            }
-            (res.is_some(), st.search_query.clone())
-        };
-
-        if restored_ok {
-            if !active_query.trim().is_empty() {
-                self.refresh_active_search_results();
-            } else {
-                self.update_visible_cells(true);
+        match self.feed.borrow().list_versions(card_id) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ropad: failed to list versions for card {card_id}: {e}");
+                Vec::new()
             }
         }
     }
 
-    pub fn confirm_and_soft_delete(&self, card_id: i64) {
-        self.collapse_active_card(true);
+    fn restore_card_version(&self, card_id: i64, version_num: i64) {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self
+            .feed
+            .borrow_mut()
+            .restore_version(card_id, version_num)
+        {
+            eprintln!("ropad: failed to restore version {version_num} for card {card_id}: {e}");
+            return;
+        }
+        self.sync_viewport();
+    }
+
+    fn confirm_and_soft_delete(&self, card_id: i64) {
+        self.collapse_active_card();
 
         let alert = NSAlert::new(self.mtm);
         alert.setAlertStyle(NSAlertStyle::Warning);
@@ -1427,39 +872,29 @@ impl FeedController {
         let _ = alert.addButtonWithTitle(&NSString::from_str("确认删除"));
 
         if alert.runModal() == NSAlertSecondButtonReturn {
-            self.soft_delete_card_without_prompt(card_id);
+            self.flush_editor_buffer_if_editing();
+            if let Err(e) = self.feed.borrow_mut().soft_delete_card(card_id) {
+                eprintln!("ropad: failed to soft-delete card {card_id}: {e}");
+                return;
+            }
+            self.sync_viewport();
         }
     }
 
-    pub fn soft_delete_card_without_prompt(&self, card_id: i64) {
-        if self.state.borrow().active_card.map(|(id, _)| id) == Some(card_id) {
-            self.finish_edit(false);
-            self.state.borrow_mut().active_card = None;
-        }
-
-        let feed_width = self.current_feed_width();
-        let (detached_cell, new_count) = {
-            let mut st = self.state.borrow_mut();
-            if st.db.soft_delete_card(card_id, now_ms()).is_err() {
-                return;
+    fn restore_deleted_card(&self, card_id: i64) {
+        let res = self.feed.borrow_mut().restore_deleted_card(card_id);
+        match res {
+            Ok(toast_opt) => {
+                self.sync_viewport();
+                if let Some(toast) = toast_opt {
+                    let cb = self.callbacks.borrow().status_toast.clone();
+                    if let Some(cb) = cb {
+                        cb(toast.text);
+                    }
+                }
             }
-            st.preview_cache.remove(card_id);
-            st.rendered_cache.remove(card_id);
-            let detached = st.mounted_cells.remove(&card_id).inspect(|c| {
-                st.recycle_pool.push(c.clone());
-            });
-            st.all_metas.retain(|m| m.id != card_id);
-            st.visible_metas.retain(|m| m.id != card_id);
-            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-            (detached, st.visible_metas.len())
-        };
-
-        if let Some(cell) = detached_cell {
-            cell.cancel_timers();
-            cell.removeFromSuperview();
+            Err(e) => eprintln!("ropad: failed to restore card {card_id}: {e}"),
         }
-        self.notify_chrome(new_count, false);
-        self.update_visible_cells(true);
     }
 
     pub fn paste_new_card_from_clipboard(&self) {
@@ -1471,271 +906,88 @@ impl FeedController {
         if text.is_empty() {
             return;
         }
-        self.insert_pasted_text(&text);
-    }
-
-    pub fn insert_pasted_text(&self, text: &str) {
-        if text.is_empty() {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().paste_text(&text) {
+            eprintln!("ropad: failed to paste card: {e}");
             return;
         }
-        self.collapse_active_card(true);
-
-        let feed_width = self.current_feed_width();
-        let (was_searching, needs_rebind, new_idx, new_count) = {
-            let mut st = self.state.borrow_mut();
-            let Ok(outcome) = st.db.insert_card(text, now_ms()) else {
-                return;
-            };
-            if outcome.should_trigger_backup
-                && let Some(ref worker) = st.backup_worker
-            {
-                worker.trigger();
-            }
-
-            let new_id = outcome.meta.id;
-            st.all_metas.push(outcome.meta.clone());
-            st.all_metas.sort_by_key(card_sort_key);
-
-            if !st.search_query.trim().is_empty() {
-                st.search_query.clear();
-                st.rendered_cache.clear();
-                st.visible_metas = st.all_metas.clone();
-                Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-                let new_idx = st
-                    .id_to_index
-                    .get(&new_id)
-                    .copied()
-                    .unwrap_or_else(|| st.visible_metas.len().saturating_sub(1));
-                (true, true, new_idx, st.visible_metas.len())
-            } else {
-                let (avg_char_w, est_line_h) = estimated_metrics_for_font(st.font_size);
-                let est_h = estimate_collapsed_height(
-                    outcome.meta.char_count,
-                    outcome.meta.newline_count,
-                    card_content_width(feed_width),
-                    avg_char_w,
-                    est_line_h,
-                    CARD_CHROME_HEIGHT,
-                );
-                let append_at_end = st
-                    .visible_metas
-                    .last()
-                    .is_none_or(|last| card_sort_key(last) <= card_sort_key(&outcome.meta));
-                if append_at_end {
-                    let idx = st.visible_metas.len();
-                    st.id_to_index.insert(new_id, idx);
-                    st.visible_metas.push(outcome.meta);
-                    st.fenwick.push(est_h);
-                    (false, false, idx, st.visible_metas.len())
-                } else {
-                    let mut heights_by_id: HashMap<i64, f64> = st
-                        .visible_metas
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| (m.id, st.fenwick.height_at(i)))
-                        .collect();
-                    heights_by_id.insert(new_id, est_h);
-                    st.visible_metas.push(outcome.meta);
-                    st.visible_metas.sort_by_key(card_sort_key);
-                    Self::rebuild_indices_preserving_heights(&mut st, &heights_by_id);
-                    let new_idx = st
-                        .id_to_index
-                        .get(&new_id)
-                        .copied()
-                        .unwrap_or_else(|| st.visible_metas.len().saturating_sub(1));
-                    (false, true, new_idx, st.visible_metas.len())
-                }
-            }
-        };
-
-        if was_searching {
-            self.recycle_all_mounted();
-        }
-        if needs_rebind {
-            self.update_visible_cells(true);
-        }
-        self.notify_chrome(new_count, was_searching);
-        if new_idx + 1 == new_count {
-            self.scroll_to_bottom();
-        } else {
-            let vis_h = self
-                .scroll_view
-                .contentView()
-                .documentVisibleRect()
-                .size
-                .height;
-            let target_y = {
-                let st = self.state.borrow();
-                let card_bottom =
-                    TOP_PADDING + st.fenwick.prefix_sum(new_idx) + st.fenwick.height_at(new_idx);
-                (card_bottom - vis_h).max(0.0)
-            };
-            self.scroll_to_y(target_y);
-            self.update_visible_cells(false);
-        }
+        self.sync_viewport();
     }
 
-    fn refresh_active_search_results(&self) {
-        self.recycle_all_mounted();
-        let feed_width = self.current_feed_width();
-        let count = {
-            let mut st = self.state.borrow_mut();
-            st.rendered_cache.clear();
-            let matched_ids: HashSet<i64> = st
-                .db
-                .search_visible_ids(&st.search_query)
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            st.visible_metas = st
-                .all_metas
-                .iter()
-                .filter(|m| matched_ids.contains(&m.id))
-                .cloned()
-                .collect();
-            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-            st.visible_metas.len()
-        };
-        self.notify_chrome(count, false);
-        self.update_visible_cells(true);
+    pub fn create_blank_card_and_edit(&self) {
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().create_blank_card() {
+            eprintln!("ropad: failed to create blank card: {e}");
+            return;
+        }
+        self.sync_viewport();
     }
 
     pub fn apply_search_query(&self, query: String) {
-        // Keep focus on NSSearchField (restore_feed_focus = false)
-        self.collapse_active_card(false);
-        self.recycle_all_mounted();
-
-        let feed_width = self.current_feed_width();
-        let (is_cleared, count) = {
-            let mut st = self.state.borrow_mut();
-            st.search_query = query;
-            st.rendered_cache.clear();
-
-            let cleared = st.search_query.trim().is_empty();
-            if cleared {
-                st.visible_metas = st.all_metas.clone();
-            } else {
-                let matched_ids: HashSet<i64> = st
-                    .db
-                    .search_visible_ids(&st.search_query)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                st.visible_metas = st
-                    .all_metas
-                    .iter()
-                    .filter(|m| matched_ids.contains(&m.id))
-                    .cloned()
-                    .collect();
-            }
-            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-            (cleared, st.visible_metas.len())
-        };
-
-        self.notify_chrome(count, false);
-        if is_cleared {
-            self.update_visible_cells(true);
-            self.scroll_to_bottom();
-        } else {
-            self.scroll_to_y(0.0);
-            self.update_visible_cells(true);
+        self.flush_editor_buffer_if_editing();
+        if let Err(e) = self.feed.borrow_mut().set_search_query(&query) {
+            eprintln!("ropad: failed to apply search query: {e}");
+            return;
         }
+        self.sync_viewport();
     }
 
     pub fn apply_theme(&self, palette: ThemePalette) {
-        let (font_size, font_family) = {
-            let mut st = self.state.borrow_mut();
-            st.palette = palette;
-            (st.font_size, st.font_family.clone())
-        };
+        self.palette.set(palette);
         self.scroll_view
             .setBackgroundColor(&ns_color(palette.window_bg, 1.0));
         self.empty_label
             .setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
-        self.editor().apply_style(&palette, font_size, &font_family);
-        self.update_visible_cells(true);
+        let font_family = self.font_family.borrow().clone();
+        self.editor()
+            .apply_style(&palette, self.font_size.get(), &font_family);
+        self.feed.borrow_mut().invalidate_appearance();
+        self.sync_viewport();
     }
 
     pub fn apply_font_size(&self, requested_size: f64) {
         let new_size = clamp_font_size(requested_size);
-        let current = self.state.borrow().font_size;
-        if (new_size - current).abs() < 0.1 {
+        if (new_size - self.font_size.get()).abs() < 0.1 {
             return;
         }
-        self.set_setting("font_size", &format!("{}", new_size as u32));
-        self.state.borrow_mut().font_size = new_size;
-        self.reflow_for_typography_change();
+        self.font_size.set(new_size);
+        self.apply_typography_change();
     }
 
     pub fn apply_font_family(&self, requested_family: &str) {
         let normalized = parse_saved_font_family(Some(requested_family));
-        if self.state.borrow().font_family == normalized {
+        if *self.font_family.borrow() == normalized {
             return;
         }
-        self.set_setting("font_family", &normalized);
-        self.state.borrow_mut().font_family = normalized;
-        self.reflow_for_typography_change();
+        *self.font_family.borrow_mut() = normalized;
+        self.apply_typography_change();
     }
 
-    fn reflow_for_typography_change(&self) {
-        let feed_width = self.current_feed_width();
-        let vis_rect = self.scroll_view.contentView().documentVisibleRect();
-        let anchor = {
-            let st = self.state.borrow();
-            if st.visible_metas.is_empty() {
-                None
-            } else {
-                let top_y = (vis_rect.origin.y - TOP_PADDING).max(0.0);
-                let idx = st.fenwick.index_at_y(top_y);
-                let offset = vis_rect.origin.y - (TOP_PADDING + st.fenwick.prefix_sum(idx));
-                Some((idx, offset))
-            }
-        };
-
-        let (palette, font_size, font_family, pinned_active) = {
-            let mut st = self.state.borrow_mut();
-            Self::rebuild_indices_and_fenwick(&mut st, feed_width);
-            let pinned = st.active_card.and_then(|(id, ui_state)| {
-                let idx = *st.id_to_index.get(&id)?;
-                let cell = st.mounted_cells.get(&id)?.clone();
-                Some((idx, ui_state, cell))
-            });
-            (st.palette, st.font_size, st.font_family.clone(), pinned)
-        };
-
+    fn apply_typography_change(&self) {
+        let palette = self.palette.get();
+        let font_size = self.font_size.get();
+        let font_family = self.font_family.borrow().clone();
         self.empty_label
             .setFont(Some(&regular_font_for_family(&font_family, font_size)));
-        self.editor().apply_style(&palette, font_size, &font_family);
-
-        if let Some((idx, ui_state, cell)) = pinned_active {
-            let editor_ref = if ui_state == CardUiState::ExpandedEdit {
-                Some(self.editor())
-            } else {
-                None
-            };
-            let (h, _) = cell.layout_for_width(feed_width, editor_ref.as_deref());
-            self.state.borrow_mut().fenwick.update_to(idx, h);
+        let editor = self.editor();
+        editor.apply_style(&palette, font_size, &font_family);
+        if matches!(
+            self.feed.borrow().active_card(),
+            Some((_, CardUiState::ExpandedEdit))
+        ) {
+            let h = editor.layout_for_width(card_content_width(self.read_viewport().width));
+            self.last_editor_height.set(h);
+            self.editor_height_dirty.set(true);
         }
-
-        self.update_visible_cells(true);
-
-        if let Some((anchor_idx, anchor_offset)) = anchor {
-            let new_y = {
-                let st = self.state.borrow();
-                TOP_PADDING + st.fenwick.prefix_sum(anchor_idx) + anchor_offset
-            };
-            let _g = LayoutGuard::try_enter(&self.in_layout);
-            self.scroll_to_y(new_y);
-            drop(_g);
-            self.update_visible_cells(false);
-        }
+        self.feed.borrow_mut().set_typography(font_size, &font_family);
+        self.sync_viewport();
     }
 
     pub fn shutdown(&self) {
-        self.finish_edit(false);
-        let worker = self.state.borrow_mut().backup_worker.take();
-        if let Some(w) = worker {
-            w.shutdown();
+        self.flush_editor_buffer_if_editing();
+        self.editor().cancel_draft_timer();
+        if let Err(e) = self.feed.borrow_mut().shutdown() {
+            eprintln!("ropad: failed to shut down feed cleanly: {e}");
         }
     }
 }

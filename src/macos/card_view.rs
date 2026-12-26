@@ -1,14 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSCompositingOperation, NSCursor, NSEvent, NSGraphicsContext, NSImage,
-    NSImageInterpolation, NSLayoutManager, NSLineBreakMode, NSMenu, NSMenuItem, NSTextContainer,
-    NSTextDelegate, NSTextField, NSTextStorage, NSTextView, NSTextViewDelegate, NSTrackingArea,
-    NSTrackingAreaOptions, NSView,
+    NSBezierPath, NSCursor, NSEvent, NSImage, NSLayoutManager, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSTextContainer, NSTextDelegate, NSTextField, NSTextStorage, NSTextView, NSTextViewDelegate,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint,
@@ -16,41 +15,52 @@ use objc2_foundation::{
 };
 
 use crate::core::db::{CardMeta, CardVersion};
+use crate::core::feed::{
+    CARD_BODY_BOTTOM_GAP, CARD_BODY_TOP_GAP, CARD_CHROME_HEIGHT, CARD_HEADER_HEIGHT,
+    CARD_OUTER_GAP_Y, CARD_OUTER_MARGIN_X, CARD_PADDING_X, CardUiState, card_content_width,
+};
 use crate::core::fonts::{clamp_font_size, parse_saved_font_family};
 use crate::core::icons::PixelIcon;
 use crate::core::theme::ThemePalette;
 use crate::macos::style::{
-    build_pixel_ns_image, default_bold_font, default_regular_font, format_local_timestamp_ms,
-    ns_color, regular_font_for_family,
+    build_pixel_ns_image, default_bold_font, default_regular_font, draw_pixel_sprite,
+    format_local_timestamp_ms, make_static_label, ns_color, regular_font_for_family,
 };
 
-pub const CARD_OUTER_MARGIN_X: f64 = 16.0;
-pub const CARD_OUTER_GAP_Y: f64 = 10.0;
-pub const CARD_PADDING_X: f64 = 14.0;
-pub const CARD_HEADER_HEIGHT: f64 = 28.0;
-pub const CARD_BODY_TOP_GAP: f64 = 6.0;
-pub const CARD_BODY_BOTTOM_GAP: f64 = 6.0;
-pub const CARD_FOOTER_HEIGHT: f64 = 30.0;
 pub const FOOTER_ACTION_BTN_SIZE: f64 = 24.0;
 pub const FOOTER_ACTION_GAP: f64 = 8.0;
-pub const CARD_CHROME_HEIGHT: f64 =
-    CARD_HEADER_HEIGHT + CARD_BODY_TOP_GAP + CARD_BODY_BOTTOM_GAP + CARD_FOOTER_HEIGHT + CARD_OUTER_GAP_Y;
-
-pub fn card_content_width(feed_width: f64) -> f64 {
-    (feed_width - 2.0 * CARD_OUTER_MARGIN_X - 2.0 * CARD_PADDING_X).max(64.0)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardUiState {
-    CollapsedView,
-    ExpandedView,
-    ExpandedEdit,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextKitMeasureResult {
     pub text_height: f64,
     pub overflowed_10_lines: bool,
+}
+
+fn measure_textkit_layout(
+    layout_manager: &NSLayoutManager,
+    text_container: &NSTextContainer,
+    width: f64,
+    max_lines: usize,
+) -> TextKitMeasureResult {
+    text_container.setContainerSize(NSSize::new(width.max(64.0), f64::MAX));
+    text_container.setLineFragmentPadding(0.0);
+    text_container.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    text_container.setMaximumNumberOfLines(max_lines);
+
+    layout_manager.ensureLayoutForTextContainer(text_container);
+    let used = layout_manager.usedRectForTextContainer(text_container);
+    let glyph_range = layout_manager.glyphRangeForTextContainer(text_container);
+    let total_glyphs = layout_manager.numberOfGlyphs();
+
+    let text_height = used.size.height.ceil().max(20.0);
+    let overflowed_10_lines = max_lines > 0
+        && total_glyphs > 0
+        && (glyph_range.location + glyph_range.length) < total_glyphs;
+
+    TextKitMeasureResult {
+        text_height,
+        overflowed_10_lines,
+    }
 }
 
 pub fn measure_attributed_text(
@@ -64,27 +74,11 @@ pub fn measure_attributed_text(
         NSTextContainer::alloc(),
         NSSize::new(width.max(64.0), f64::MAX),
     );
-    text_container.setLineFragmentPadding(0.0);
-    text_container.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-    text_container.setMaximumNumberOfLines(max_lines);
     layout_manager.addTextContainer(&text_container);
     text_storage.addLayoutManager(&layout_manager);
     text_storage.setAttributedString(attr);
 
-    layout_manager.ensureLayoutForTextContainer(&text_container);
-    let used = layout_manager.usedRectForTextContainer(&text_container);
-    let glyph_range = layout_manager.glyphRangeForTextContainer(&text_container);
-    let total_glyphs = layout_manager.numberOfGlyphs();
-
-    let text_height = used.size.height.ceil().max(20.0);
-    let overflowed_10_lines = max_lines > 0
-        && total_glyphs > 0
-        && (glyph_range.location + glyph_range.length) < total_glyphs;
-
-    TextKitMeasureResult {
-        text_height,
-        overflowed_10_lines,
-    }
+    measure_textkit_layout(&layout_manager, &text_container, width, max_lines)
 }
 
 // ---------------------------------------------------------------------------
@@ -119,6 +113,17 @@ define_class!(
     impl PixelIconButton {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            self.trigger_click();
             true
         }
 
@@ -171,8 +176,7 @@ define_class!(
                 && loc.x <= b.size.width
                 && loc.y <= b.size.height;
             if inside {
-                let cb = Rc::clone(&self.ivars().state.borrow().on_click);
-                cb(self);
+                self.trigger_click();
             }
         }
 
@@ -200,23 +204,7 @@ define_class!(
             let x = ((bounds.size.width - 16.0) * 0.5).floor();
             let y = ((bounds.size.height - 16.0) * 0.5).floor();
             let dst = NSRect::new(NSPoint::new(x, y), NSSize::new(16.0, 16.0));
-            let src = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(16.0, 16.0));
-
-            if let Some(ctx) = NSGraphicsContext::currentContext() {
-                let prev = ctx.imageInterpolation();
-                ctx.setImageInterpolation(NSImageInterpolation::None);
-                unsafe {
-                    img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        dst,
-                        src,
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                        true,
-                        None,
-                    );
-                }
-                ctx.setImageInterpolation(prev);
-            }
+            draw_pixel_sprite(img, dst);
         }
     }
 );
@@ -279,6 +267,23 @@ impl PixelIconButton {
     pub fn reset_hover(&self) {
         self.ivars().state.borrow_mut().hovered = false;
     }
+
+    pub fn trigger_click(&self) {
+        let cb = Rc::clone(&self.ivars().state.borrow().on_click);
+        cb(self);
+    }
+
+    pub fn set_accessibility_title(&self, title: &str) {
+        let ns_title = NSString::from_str(title);
+        self.setToolTip(Some(&ns_title));
+        let ax_role = NSString::from_str("AXButton");
+        unsafe {
+            let _: () = msg_send![self, setAccessibilityElement: true];
+            let _: () = msg_send![self, setAccessibilityRole: &*ax_role];
+            let _: () = msg_send![self, setAccessibilityLabel: &*ns_title];
+            let _: () = msg_send![self, setAccessibilityTitle: &*ns_title];
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +294,7 @@ pub struct MarkdownBodyIvars {
     text_storage: Retained<NSTextStorage>,
     layout_manager: Retained<NSLayoutManager>,
     text_container: Retained<NSTextContainer>,
-    card_id: Cell<i64>,
+    card_id: Rc<Cell<i64>>,
     overflowed_10_lines: Cell<bool>,
     on_click: Rc<dyn Fn(i64)>,
 }
@@ -338,7 +343,11 @@ define_class!(
 );
 
 impl MarkdownBodyView {
-    pub fn new(mtm: MainThreadMarker, on_click: Rc<dyn Fn(i64)>) -> Retained<Self> {
+    pub fn new(
+        mtm: MainThreadMarker,
+        card_id: Rc<Cell<i64>>,
+        on_click: Rc<dyn Fn(i64)>,
+    ) -> Retained<Self> {
         let text_storage = NSTextStorage::new();
         let layout_manager = NSLayoutManager::new();
         let text_container = NSTextContainer::initWithSize(
@@ -355,7 +364,7 @@ impl MarkdownBodyView {
             text_storage,
             layout_manager,
             text_container,
-            card_id: Cell::new(0),
+            card_id,
             overflowed_10_lines: Cell::new(false),
             on_click,
         });
@@ -363,43 +372,16 @@ impl MarkdownBodyView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    pub fn set_card_content(&self, card_id: i64, attr: &NSAttributedString) {
-        let iv = self.ivars();
-        iv.card_id.set(card_id);
-        iv.text_storage.setAttributedString(attr);
+    pub fn set_card_content(&self, attr: &NSAttributedString) {
+        self.ivars().text_storage.setAttributedString(attr);
     }
 
     pub fn relayout(&self, width: f64, max_lines: usize) -> TextKitMeasureResult {
         let iv = self.ivars();
-        iv.text_container
-            .setContainerSize(NSSize::new(width.max(64.0), f64::MAX));
-        iv.text_container.setLineFragmentPadding(0.0);
-        iv.text_container
-            .setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-        iv.text_container.setMaximumNumberOfLines(max_lines);
-
-        iv.layout_manager
-            .ensureLayoutForTextContainer(&iv.text_container);
-        let used = iv
-            .layout_manager
-            .usedRectForTextContainer(&iv.text_container);
-        let glyph_range = iv
-            .layout_manager
-            .glyphRangeForTextContainer(&iv.text_container);
-        let total_glyphs = iv.layout_manager.numberOfGlyphs();
-
-        let text_height = used.size.height.ceil().max(20.0);
-        let overflowed_10_lines = max_lines > 0
-            && total_glyphs > 0
-            && (glyph_range.location + glyph_range.length) < total_glyphs;
-
-        iv.overflowed_10_lines.set(overflowed_10_lines);
+        let res = measure_textkit_layout(&iv.layout_manager, &iv.text_container, width, max_lines);
+        iv.overflowed_10_lines.set(res.overflowed_10_lines);
         self.setNeedsDisplay(true);
-
-        TextKitMeasureResult {
-            text_height,
-            overflowed_10_lines,
-        }
+        res
     }
 
     pub fn overflowed_10_lines(&self) -> bool {
@@ -531,14 +513,15 @@ impl CardEditorDelegate {
 }
 
 fn measure_text_view_height(tv: &NSTextView) -> f64 {
+    let min_height = tv.minSize().height.max(24.0);
     unsafe {
         if let (Some(lm), Some(tc)) = (tv.layoutManager(), tv.textContainer()) {
             lm.ensureLayoutForTextContainer(&tc);
             let used = lm.usedRectForTextContainer(&tc);
-            return used.size.height.ceil().max(24.0);
+            return used.size.height.ceil().max(min_height);
         }
     }
-    tv.frame().size.height.ceil().max(24.0)
+    tv.frame().size.height.ceil().max(min_height)
 }
 
 pub struct SharedCardEditor {
@@ -633,8 +616,9 @@ impl SharedCardEditor {
 
     pub fn layout_for_width(&self, width: f64) -> f64 {
         let w = width.max(64.0);
-        self.text_view.setMinSize(NSSize::new(w, 24.0));
-        self.text_view.setFrameSize(NSSize::new(w, 24.0));
+        let min_h = (self.font_size.get() * 1.45).ceil().max(24.0);
+        self.text_view.setMinSize(NSSize::new(w, min_h));
+        self.text_view.setFrameSize(NSSize::new(w, min_h));
         unsafe {
             if let Some(tc) = self.text_view.textContainer() {
                 tc.setContainerSize(NSSize::new(w, f64::MAX));
@@ -660,11 +644,6 @@ impl SharedCardEditor {
         self.text_view
             .setInsertionPointColor(Some(&ns_color(palette.accent, 1.0)));
         iv.suppress_change.set(prev_suppress);
-    }
-
-    pub fn apply_theme(&self, palette: &ThemePalette) {
-        let fam = self.font_family.borrow().clone();
-        self.apply_style(palette, self.font_size.get(), &fam);
     }
 
     pub fn current_text(&self) -> String {
@@ -704,16 +683,16 @@ pub struct CardActionCallbacks {
     pub on_toggle_expand: Rc<dyn Fn(i64)>,
     pub on_copy: Rc<dyn Fn(i64)>,
     pub on_delete: Rc<dyn Fn(i64)>,
+    pub on_restore_deleted: Rc<dyn Fn(i64)>,
     pub on_request_versions: Rc<dyn Fn(i64) -> Vec<CardVersion>>,
     pub on_restore_version: Rc<dyn Fn(i64, i64)>,
 }
 
 struct CardCellState {
-    card_id: i64,
     current_version: i64,
     ui_state: CardUiState,
+    is_deleted_mode: bool,
     palette: ThemePalette,
-    overflowed_10_lines: bool,
     copied_timer: Option<Retained<NSTimer>>,
 }
 
@@ -729,6 +708,7 @@ pub struct CardCellIvars {
     footer_history_btn: Retained<PixelIconButton>,
     expand_btn: Retained<PixelIconButton>,
     copy_btn: Retained<PixelIconButton>,
+    restore_btn: Retained<PixelIconButton>,
 }
 
 define_class!(
@@ -787,7 +767,7 @@ define_class!(
 
         #[unsafe(method(onVersionMenuItem:))]
         fn on_version_menu_item(&self, sender: &NSMenuItem) {
-            let card_id = self.ivars().state.borrow().card_id;
+            let card_id = self.ivars().card_id_cell.get();
             let version_num = sender.tag() as i64;
             if version_num > 0 {
                 let cb = Rc::clone(&self.ivars().callbacks.on_restore_version);
@@ -826,31 +806,32 @@ impl CardCellView {
         palette: ThemePalette,
         callbacks: CardActionCallbacks,
     ) -> Retained<Self> {
-        let timestamp_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        timestamp_label.setFont(Some(&default_regular_font(11.5)));
-        timestamp_label.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
-        timestamp_label.setDrawsBackground(false);
-        timestamp_label.setBezeled(false);
-        timestamp_label.setEditable(false);
-        timestamp_label.setSelectable(false);
-
-        let version_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        version_label.setFont(Some(&default_bold_font(11.0)));
-        version_label.setTextColor(Some(&ns_color(palette.accent, 1.0)));
-        version_label.setDrawsBackground(false);
-        version_label.setBezeled(false);
-        version_label.setEditable(false);
-        version_label.setSelectable(false);
-
-        let body_view = MarkdownBodyView::new(mtm, Rc::clone(&callbacks.on_body_click));
+        let timestamp_label = make_static_label(
+            mtm,
+            "",
+            &default_regular_font(11.5),
+            &ns_color(palette.fg_muted, 1.0),
+        );
+        let version_label = make_static_label(
+            mtm,
+            "",
+            &default_bold_font(11.0),
+            &ns_color(palette.accent, 1.0),
+        );
 
         let card_id_cell = Rc::new(Cell::new(0i64));
+        let body_view = MarkdownBodyView::new(
+            mtm,
+            Rc::clone(&card_id_cell),
+            Rc::clone(&callbacks.on_body_click),
+        );
 
+        let owner_cell: Rc<RefCell<Option<Weak<CardCellView>>>> = Rc::new(RefCell::new(None));
         let make_history_cb = || -> Rc<dyn Fn(&PixelIconButton)> {
+            let owner = Rc::clone(&owner_cell);
             Rc::new(move |btn: &PixelIconButton| {
-                if let Some(sv) = unsafe { btn.superview() }
-                    && let Some(cell) = sv.downcast_ref::<CardCellView>()
-                {
+                let cell = owner.borrow().as_ref().and_then(|w| w.load());
+                if let Some(cell) = cell {
                     cell.show_version_menu(btn);
                 }
             })
@@ -863,6 +844,7 @@ impl CardCellView {
             false,
             make_history_cb(),
         );
+        header_history_btn.set_accessibility_title("历史版本");
         let footer_history_btn = PixelIconButton::new(
             mtm,
             PixelIcon::History,
@@ -870,6 +852,7 @@ impl CardCellView {
             false,
             make_history_cb(),
         );
+        footer_history_btn.set_accessibility_title("历史版本");
 
         let delete_cb_src = Rc::clone(&callbacks.on_delete);
         let delete_id = Rc::clone(&card_id_cell);
@@ -882,6 +865,7 @@ impl CardCellView {
                 delete_cb_src(delete_id.get());
             }),
         );
+        delete_btn.set_accessibility_title("删除卡片");
 
         let expand_cb_src = Rc::clone(&callbacks.on_toggle_expand);
         let expand_id = Rc::clone(&card_id_cell);
@@ -894,6 +878,7 @@ impl CardCellView {
                 expand_cb_src(expand_id.get());
             }),
         );
+        expand_btn.set_accessibility_title("展开或收起");
 
         let copy_cb_src = Rc::clone(&callbacks.on_copy);
         let copy_id = Rc::clone(&card_id_cell);
@@ -906,15 +891,29 @@ impl CardCellView {
                 copy_cb_src(copy_id.get());
             }),
         );
+        copy_btn.set_accessibility_title("拷贝卡片");
+
+        let restore_cb_src = Rc::clone(&callbacks.on_restore_deleted);
+        let restore_id = Rc::clone(&card_id_cell);
+        let restore_btn = PixelIconButton::new(
+            mtm,
+            PixelIcon::Restore,
+            palette,
+            false,
+            Rc::new(move |_| {
+                restore_cb_src(restore_id.get());
+            }),
+        );
+        restore_btn.set_accessibility_title("恢复卡片");
+        restore_btn.setHidden(true);
 
         let this = mtm.alloc::<Self>().set_ivars(CardCellIvars {
             card_id_cell,
             state: RefCell::new(CardCellState {
-                card_id: 0,
                 current_version: 1,
                 ui_state: CardUiState::CollapsedView,
+                is_deleted_mode: false,
                 palette,
-                overflowed_10_lines: false,
                 copied_timer: None,
             }),
             callbacks,
@@ -926,9 +925,11 @@ impl CardCellView {
             footer_history_btn: footer_history_btn.clone(),
             expand_btn: expand_btn.clone(),
             copy_btn: copy_btn.clone(),
+            restore_btn: restore_btn.clone(),
         });
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(600.0, 100.0));
         let cell: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        *owner_cell.borrow_mut() = Some(Weak::from_retained(&cell));
 
         cell.addSubview(&timestamp_label);
         cell.addSubview(&version_label);
@@ -938,6 +939,7 @@ impl CardCellView {
         cell.addSubview(&footer_history_btn);
         cell.addSubview(&expand_btn);
         cell.addSubview(&copy_btn);
+        cell.addSubview(&restore_btn);
         cell
     }
 
@@ -945,10 +947,8 @@ impl CardCellView {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let (card_id, current_ver) = {
-            let st = self.ivars().state.borrow();
-            (st.card_id, st.current_version)
-        };
+        let card_id = self.ivars().card_id_cell.get();
+        let current_ver = self.ivars().state.borrow().current_version;
         let versions = (self.ivars().callbacks.on_request_versions)(card_id);
         if versions.is_empty() {
             return;
@@ -1009,6 +1009,7 @@ impl CardCellView {
         &self,
         meta: &CardMeta,
         ui_state: CardUiState,
+        is_deleted_mode: bool,
         attr: Option<&NSAttributedString>,
         palette: ThemePalette,
     ) {
@@ -1017,19 +1018,26 @@ impl CardCellView {
         iv.card_id_cell.set(meta.id);
         {
             let mut st = iv.state.borrow_mut();
-            st.card_id = meta.id;
             st.current_version = meta.current_version;
             st.ui_state = ui_state;
+            st.is_deleted_mode = is_deleted_mode;
             st.palette = palette;
         }
 
-        let ts_str = format_local_timestamp_ms(meta.created_at_ms);
+        let ts_str = if is_deleted_mode {
+            format!(
+                "已删除 · {}",
+                format_local_timestamp_ms(meta.deleted_at_ms.unwrap_or(meta.updated_at_ms))
+            )
+        } else {
+            format_local_timestamp_ms(meta.created_at_ms)
+        };
         iv.timestamp_label
             .setStringValue(&NSString::from_str(&ts_str));
         iv.timestamp_label
             .setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
 
-        let has_history = meta.current_version >= 2;
+        let has_history = !is_deleted_mode && meta.current_version >= 2;
         if has_history {
             iv.version_label
                 .setStringValue(&NSString::from_str(&format!("v{}", meta.current_version)));
@@ -1039,12 +1047,15 @@ impl CardCellView {
         iv.version_label.setHidden(!has_history);
         iv.header_history_btn.setHidden(!has_history);
         iv.footer_history_btn.setHidden(!has_history);
+        iv.delete_btn.setHidden(is_deleted_mode);
+        iv.restore_btn.setHidden(!is_deleted_mode);
 
         iv.header_history_btn.apply_theme(palette);
         iv.footer_history_btn.apply_theme(palette);
         iv.delete_btn.apply_theme(palette);
         iv.expand_btn.apply_theme(palette);
         iv.copy_btn.apply_theme(palette);
+        iv.restore_btn.apply_theme(palette);
         iv.copy_btn.set_icon(PixelIcon::Copy, false);
 
         for btn in [
@@ -1053,26 +1064,44 @@ impl CardCellView {
             &iv.delete_btn,
             &iv.expand_btn,
             &iv.copy_btn,
+            &iv.restore_btn,
         ] {
             btn.reset_hover();
         }
 
         if let Some(attr_str) = attr {
-            iv.body_view.set_card_content(meta.id, attr_str);
+            iv.body_view.set_card_content(attr_str);
         }
         iv.body_view.setHidden(ui_state == CardUiState::ExpandedEdit);
         self.setNeedsDisplay(true);
     }
 
+    pub fn attach_editor(&self, editor: &SharedCardEditor) {
+        let tv = editor.view();
+        let inner_x = CARD_OUTER_MARGIN_X + CARD_PADDING_X;
+        let body_y = CARD_HEADER_HEIGHT + CARD_BODY_TOP_GAP;
+        tv.removeFromSuperview();
+        self.addSubview(tv);
+        tv.setFrame(NSRect::new(
+            NSPoint::new(inner_x, body_y),
+            tv.frame().size,
+        ));
+        editor.clear_undo_history();
+    }
+
     pub fn layout_for_width(
         &self,
         feed_width: f64,
-        editor: Option<&SharedCardEditor>,
+        editor_height: Option<f64>,
     ) -> (f64, bool) {
         let iv = self.ivars();
-        let (ui_state, has_history) = {
+        let (ui_state, has_history, is_deleted_mode) = {
             let st = iv.state.borrow();
-            (st.ui_state, st.current_version >= 2)
+            (
+                st.ui_state,
+                !st.is_deleted_mode && st.current_version >= 2,
+                st.is_deleted_mode,
+            )
         };
 
         let content_w = card_content_width(feed_width);
@@ -1081,9 +1110,10 @@ impl CardCellView {
         let inner_x = card_left + CARD_PADDING_X;
 
         // Header row
+        let ts_w = if is_deleted_mode { 224.0 } else { 152.0 };
         iv.timestamp_label.setFrame(NSRect::new(
             NSPoint::new(inner_x, 7.0),
-            NSSize::new(152.0, 16.0),
+            NSSize::new(ts_w, 16.0),
         ));
         iv.version_label.setFrame(NSRect::new(
             NSPoint::new(inner_x + 158.0, 7.0),
@@ -1113,50 +1143,16 @@ impl CardCellView {
                 ));
                 (res.text_height, true)
             }
-            CardUiState::ExpandedEdit => {
-                let h = if let Some(ed) = editor {
-                    let h = ed.layout_for_width(content_w);
-                    let tv = ed.view();
-                    let self_view: &NSView = self;
-                    let attached_here = unsafe { tv.superview() }
-                        .map(|sv| std::ptr::eq(&*sv as *const NSView, self_view as *const NSView))
-                        .unwrap_or(false);
-                    if !attached_here {
-                        tv.removeFromSuperview();
-                        self.addSubview(tv);
-                        if let Some(um) = tv.undoManager() {
-                            um.removeAllActions();
-                        }
-                    }
-                    tv.setFrame(NSRect::new(
-                        NSPoint::new(inner_x, body_y),
-                        NSSize::new(content_w, h),
-                    ));
-                    h
-                } else {
-                    24.0
-                };
-                (h, true)
-            }
+            CardUiState::ExpandedEdit => (editor_height.unwrap_or(24.0).max(24.0), true),
         };
 
-        iv.state.borrow_mut().overflowed_10_lines = overflowed;
-
-        // Footer action bar (right-aligned with uniform spacing: [删除] [历史] [展开/收起] [拷贝])
+        // Footer action bar (right-aligned with uniform spacing)
         let footer_y = body_y + body_h + CARD_BODY_BOTTOM_GAP + 2.0;
         let right_edge = card_left + card_w - CARD_PADDING_X;
         let btn_size = FOOTER_ACTION_BTN_SIZE;
         let gap = FOOTER_ACTION_GAP;
         let mut cursor_x = right_edge;
 
-        // Copy button (always rightmost)
-        cursor_x -= btn_size;
-        iv.copy_btn.setFrame(NSRect::new(
-            NSPoint::new(cursor_x, footer_y),
-            NSSize::new(btn_size, btn_size),
-        ));
-
-        // Expand / Collapse button
         let show_expand_btn = match ui_state {
             CardUiState::CollapsedView => overflowed,
             CardUiState::ExpandedView | CardUiState::ExpandedEdit => true,
@@ -1168,48 +1164,63 @@ impl CardCellView {
                 CardUiState::ExpandedView | CardUiState::ExpandedEdit => PixelIcon::Collapse,
             };
             iv.expand_btn.set_icon(icon, false);
-            cursor_x -= gap + btn_size;
-            iv.expand_btn.setFrame(NSRect::new(
+        }
+
+        iv.delete_btn.setHidden(is_deleted_mode);
+        iv.footer_history_btn
+            .setHidden(is_deleted_mode || !has_history);
+        iv.restore_btn.setHidden(!is_deleted_mode);
+
+        let ordered = self.footer_buttons_left_to_right(is_deleted_mode);
+        let mut first = true;
+        for btn in ordered.into_iter().rev() {
+            if btn.isHidden() {
+                continue;
+            }
+            cursor_x -= if first { btn_size } else { gap + btn_size };
+            first = false;
+            btn.setFrame(NSRect::new(
                 NSPoint::new(cursor_x, footer_y),
                 NSSize::new(btn_size, btn_size),
             ));
         }
-
-        // Footer History button (when current_version >= 2)
-        iv.footer_history_btn.setHidden(!has_history);
-        if has_history {
-            cursor_x -= gap + btn_size;
-            iv.footer_history_btn.setFrame(NSRect::new(
-                NSPoint::new(cursor_x, footer_y),
-                NSSize::new(btn_size, btn_size),
-            ));
-        }
-
-        // Delete button (same uniform spacing as all other footer icons)
-        cursor_x -= gap + btn_size;
-        iv.delete_btn.setFrame(NSRect::new(
-            NSPoint::new(cursor_x, footer_y),
-            NSSize::new(btn_size, btn_size),
-        ));
 
         let total_height = CARD_CHROME_HEIGHT + body_h;
         (total_height, overflowed)
     }
 
-    pub fn visible_footer_button_frames(&self) -> Vec<NSRect> {
+    fn footer_buttons_left_to_right(&self, is_deleted_mode: bool) -> Vec<&Retained<PixelIconButton>> {
         let iv = self.ivars();
-        let mut frames = Vec::with_capacity(4);
-        for btn in [
-            &iv.delete_btn,
-            &iv.footer_history_btn,
-            &iv.expand_btn,
-            &iv.copy_btn,
-        ] {
-            if !btn.isHidden() {
-                frames.push(btn.frame());
-            }
+        if is_deleted_mode {
+            // Recycle Bin footer: [拷贝] [展开/收起] [恢复(最右)]
+            vec![&iv.copy_btn, &iv.expand_btn, &iv.restore_btn]
+        } else {
+            // Normal footer: [删除] [历史] [展开/收起] [拷贝(最右)]
+            vec![
+                &iv.delete_btn,
+                &iv.footer_history_btn,
+                &iv.expand_btn,
+                &iv.copy_btn,
+            ]
         }
-        frames
+    }
+
+    pub fn visible_footer_button_frames(&self) -> Vec<NSRect> {
+        let is_deleted = self.ivars().state.borrow().is_deleted_mode;
+        self.footer_buttons_left_to_right(is_deleted)
+            .into_iter()
+            .filter(|btn| !btn.isHidden())
+            .map(|btn| btn.frame())
+            .collect()
+    }
+
+    pub fn restore_button_frame(&self) -> Option<NSRect> {
+        let btn = &self.ivars().restore_btn;
+        if btn.isHidden() {
+            None
+        } else {
+            Some(btn.frame())
+        }
     }
 
     pub fn flash_copied_icon(&self) {
@@ -1234,35 +1245,11 @@ impl CardCellView {
         }
     }
 
-    pub fn overflowed_10_lines(&self) -> bool {
-        self.ivars().state.borrow().overflowed_10_lines
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::fonts::DEFAULT_FONT_SIZE;
-
-    #[test]
-    fn test_textkit_10_visual_line_width_reflow() {
-        let palette = crate::core::theme::resolve_theme(Some("Catppuccin Mocha"), true);
-        let long_para = "Rust macOS 原生无限记事本动态折行测试 ".repeat(22);
-        let md = crate::core::markdown::render_markdown(&long_para);
-        let attr = crate::macos::style::build_markdown_attributed_string(
-            &md,
-            "",
-            &palette,
-            DEFAULT_FONT_SIZE,
-            "",
-        );
-
-        let narrow_collapsed = measure_attributed_text(&attr, 240.0, 10);
-        let narrow_full = measure_attributed_text(&attr, 240.0, 0);
-        assert!(narrow_collapsed.overflowed_10_lines);
-        assert!(narrow_full.text_height > narrow_collapsed.text_height);
-
-        let wide_collapsed = measure_attributed_text(&attr, 900.0, 10);
-        assert!(!wide_collapsed.overflowed_10_lines);
+    pub fn history_buttons_visible(&self) -> (bool, bool) {
+        let iv = self.ivars();
+        (
+            !iv.header_history_btn.isHidden(),
+            !iv.footer_history_btn.isHidden(),
+        )
     }
 }

@@ -2,605 +2,37 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSBezierPath, NSButton, NSCompositingOperation, NSControl, NSControlTextEditingDelegate,
-    NSCursor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSImage, NSImageInterpolation,
-    NSMenu, NSMenuItem, NSPopUpButton, NSSearchField, NSSearchFieldDelegate, NSTextAlignment,
-    NSTextField, NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSControl,
+    NSControlTextEditingDelegate, NSEventModifierFlags, NSMenu, NSMenuItem, NSScreen,
+    NSSearchField, NSSearchFieldDelegate, NSTextFieldDelegate, NSTextView, NSWindow,
+    NSWindowDelegate,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSTimer,
+    NSString,
 };
 
 use crate::core::backup::BackupWorker;
 use crate::core::db::RopadDb;
-use crate::core::fonts::{
-    DEFAULT_FONT_SIZE, EMBEDDED_FONT_DISPLAY_LABEL, FONT_SIZE_STEP, MAX_FONT_SIZE, MIN_FONT_SIZE,
-    clamp_font_size, parse_saved_font_family,
+use crate::core::feed::Feed;
+use crate::core::preferences::Preferences;
+use crate::core::window_frame::{WindowRect, clamp_window_frame_to_screens};
+use crate::macos::chrome::{
+    MIN_WINDOW_H, MIN_WINDOW_W, MainWindowChrome, TOP_BAR_HEIGHT, main_window_style_mask,
 };
-use crate::core::icons::PixelIcon;
-use crate::core::theme::{ThemePalette, resolve_theme, theme_names};
 use crate::macos::feed_view::FeedController;
+use crate::macos::settings_panel::{SettingsChange, SettingsPanel};
 use crate::macos::style::{
-    build_app_icon_ns_image, build_pixel_ns_image, default_bold_font, default_regular_font,
-    ensure_embedded_fonts_registered, list_local_font_families, ns_color,
+    apply_window_appearance, build_app_icon_ns_image, ensure_embedded_fonts_registered,
 };
 
-const TOP_BAR_HEIGHT: f64 = 44.0;
 const INITIAL_WINDOW_W: f64 = 760.0;
 const INITIAL_WINDOW_H: f64 = 820.0;
-const MIN_WINDOW_W: f64 = 420.0;
-const MIN_WINDOW_H: f64 = 480.0;
-const SETTINGS_WINDOW_W: f64 = 368.0;
-const SETTINGS_WINDOW_H: f64 = 196.0;
-
-// ---------------------------------------------------------------------------
-// PixelSpriteView (static 16x16 nearest-neighbor full-color JRPG pixel sprite)
-// ---------------------------------------------------------------------------
-
-struct PixelSpriteIvars {
-    image: Retained<NSImage>,
-}
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RopadPixelSpriteView"]
-    #[ivars = PixelSpriteIvars]
-    struct PixelSpriteView;
-
-    unsafe impl NSObjectProtocol for PixelSpriteView {}
-
-    impl PixelSpriteView {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let img = &self.ivars().image;
-            let b = self.bounds();
-            let x = ((b.size.width - 16.0) * 0.5).floor();
-            let y = ((b.size.height - 16.0) * 0.5).floor();
-            let dst = NSRect::new(NSPoint::new(x, y), NSSize::new(16.0, 16.0));
-            let src = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(16.0, 16.0));
-            if let Some(ctx) = NSGraphicsContext::currentContext() {
-                let prev = ctx.imageInterpolation();
-                ctx.setImageInterpolation(NSImageInterpolation::None);
-                unsafe {
-                    img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        dst,
-                        src,
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                        true,
-                        None,
-                    );
-                }
-                ctx.setImageInterpolation(prev);
-            }
-        }
-    }
-);
-
-impl PixelSpriteView {
-    fn new(mtm: MainThreadMarker, icon: PixelIcon) -> Retained<Self> {
-        let img = build_pixel_ns_image(icon, false);
-        let this = mtm.alloc::<Self>().set_ivars(PixelSpriteIvars { image: img });
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(20.0, 20.0));
-        unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SettingsEntryButton (top-right clickable JRPG gear + "配置" pill button)
-// ---------------------------------------------------------------------------
-
-struct SettingsEntryState {
-    palette: ThemePalette,
-    hovered: bool,
-    tracking_area: Option<Retained<NSTrackingArea>>,
-    on_click: Option<Rc<dyn Fn()>>,
-}
-
-struct SettingsEntryIvars {
-    normal_img: Retained<NSImage>,
-    hover_img: Retained<NSImage>,
-    label: Retained<NSTextField>,
-    state: RefCell<SettingsEntryState>,
-}
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RopadSettingsEntryButton"]
-    #[ivars = SettingsEntryIvars]
-    struct SettingsEntryButton;
-
-    unsafe impl NSObjectProtocol for SettingsEntryButton {}
-
-    impl SettingsEntryButton {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(updateTrackingAreas))]
-        fn update_tracking_areas(&self) {
-            unsafe {
-                let _: () = msg_send![super(self), updateTrackingAreas];
-            }
-            let mut st = self.ivars().state.borrow_mut();
-            if let Some(old) = st.tracking_area.take() {
-                self.removeTrackingArea(&old);
-            }
-            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInKeyWindow
-                | NSTrackingAreaOptions::InVisibleRect;
-            let owner: &AnyObject = self;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    opts,
-                    Some(owner),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            st.tracking_area = Some(area);
-        }
-
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            self.ivars().state.borrow_mut().hovered = true;
-            NSCursor::pointingHandCursor().set();
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            self.ivars().state.borrow_mut().hovered = false;
-            NSCursor::arrowCursor().set();
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, event: &NSEvent) {
-            let loc = self.convertPoint_fromView(event.locationInWindow(), None);
-            let b = self.bounds();
-            if loc.x >= 0.0 && loc.y >= 0.0 && loc.x <= b.size.width && loc.y <= b.size.height {
-                let cb = self.ivars().state.borrow().on_click.clone();
-                if let Some(cb) = cb {
-                    cb();
-                }
-            }
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let iv = self.ivars();
-            let st = iv.state.borrow();
-            let b = self.bounds();
-
-            let bg = if st.hovered {
-                st.palette.hover_bg
-            } else {
-                st.palette.card_bg
-            };
-            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 6.0, 6.0);
-            ns_color(bg, 1.0).setFill();
-            pill.fill();
-
-            let stroke_rect = NSRect::new(
-                NSPoint::new(0.5, 0.5),
-                NSSize::new((b.size.width - 1.0).max(1.0), (b.size.height - 1.0).max(1.0)),
-            );
-            let stroke =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(stroke_rect, 6.0, 6.0);
-            stroke.setLineWidth(1.0);
-            if st.hovered {
-                ns_color(st.palette.accent, 0.75).setStroke();
-            } else {
-                ns_color(st.palette.border, 1.0).setStroke();
-            }
-            stroke.stroke();
-
-            let img = if st.hovered {
-                &iv.hover_img
-            } else {
-                &iv.normal_img
-            };
-            let dst = NSRect::new(NSPoint::new(9.0, 6.0), NSSize::new(16.0, 16.0));
-            let src = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(16.0, 16.0));
-            if let Some(ctx) = NSGraphicsContext::currentContext() {
-                let prev = ctx.imageInterpolation();
-                ctx.setImageInterpolation(NSImageInterpolation::None);
-                unsafe {
-                    img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        dst,
-                        src,
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                        true,
-                        None,
-                    );
-                }
-                ctx.setImageInterpolation(prev);
-            }
-        }
-    }
-);
-
-impl SettingsEntryButton {
-    fn new(mtm: MainThreadMarker, palette: ThemePalette) -> Retained<Self> {
-        let label = NSTextField::labelWithString(&NSString::from_str("配置"), mtm);
-        label.setFont(Some(&default_bold_font(12.0)));
-        label.setTextColor(Some(&ns_color(palette.fg, 1.0)));
-        label.setDrawsBackground(false);
-        label.setBezeled(false);
-        label.setEditable(false);
-        label.setSelectable(false);
-        label.setFrame(NSRect::new(NSPoint::new(29.0, 6.0), NSSize::new(36.0, 16.0)));
-
-        let this = mtm.alloc::<Self>().set_ivars(SettingsEntryIvars {
-            normal_img: build_pixel_ns_image(PixelIcon::Settings, false),
-            hover_img: build_pixel_ns_image(PixelIcon::Settings, true),
-            label: label.clone(),
-            state: RefCell::new(SettingsEntryState {
-                palette,
-                hovered: false,
-                tracking_area: None,
-                on_click: None,
-            }),
-        });
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(70.0, 28.0));
-        let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
-        btn.addSubview(&label);
-        btn
-    }
-
-    fn set_on_click(&self, cb: Rc<dyn Fn()>) {
-        self.ivars().state.borrow_mut().on_click = Some(cb);
-    }
-
-    fn apply_theme(&self, palette: ThemePalette) {
-        self.ivars().state.borrow_mut().palette = palette;
-        self.ivars()
-            .label
-            .setTextColor(Some(&ns_color(palette.fg, 1.0)));
-        self.setNeedsDisplay(true);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CopyTipToastView (bottom-right floating JRPG toast showing copied char count)
-// ---------------------------------------------------------------------------
-
-pub struct CopyTipToastIvars {
-    palette: RefCell<ThemePalette>,
-    icon_img: Retained<NSImage>,
-    label: Retained<NSTextField>,
-    hide_timer: RefCell<Option<Retained<NSTimer>>>,
-    width_cell: Cell<f64>,
-}
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RopadCopyTipToastView"]
-    #[ivars = CopyTipToastIvars]
-    pub struct CopyTipToastView;
-
-    unsafe impl NSObjectProtocol for CopyTipToastView {}
-
-    impl CopyTipToastView {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            std::ptr::null_mut()
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let iv = self.ivars();
-            let p = *iv.palette.borrow();
-            let b = self.bounds();
-
-            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 7.0, 7.0);
-            ns_color(p.card_active_bg, 0.96).setFill();
-            pill.fill();
-
-            let stroke_rect = NSRect::new(
-                NSPoint::new(0.75, 0.75),
-                NSSize::new((b.size.width - 1.5).max(1.0), (b.size.height - 1.5).max(1.0)),
-            );
-            let stroke =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(stroke_rect, 7.0, 7.0);
-            stroke.setLineWidth(1.5);
-            ns_color(p.accent, 0.88).setStroke();
-            stroke.stroke();
-
-            let dst = NSRect::new(NSPoint::new(10.0, 7.0), NSSize::new(16.0, 16.0));
-            let src = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(16.0, 16.0));
-            if let Some(ctx) = NSGraphicsContext::currentContext() {
-                let prev = ctx.imageInterpolation();
-                ctx.setImageInterpolation(NSImageInterpolation::None);
-                unsafe {
-                    iv.icon_img
-                        .drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                            dst,
-                            src,
-                            NSCompositingOperation::SourceOver,
-                            1.0,
-                            true,
-                            None,
-                        );
-                }
-                ctx.setImageInterpolation(prev);
-            }
-        }
-
-        #[unsafe(method(onToastTimerFired:))]
-        fn on_toast_timer_fired(&self, _timer: &NSTimer) {
-            self.ivars().hide_timer.borrow_mut().take();
-            self.setHidden(true);
-        }
-    }
-);
-
-impl CopyTipToastView {
-    pub fn new(mtm: MainThreadMarker, palette: ThemePalette) -> Retained<Self> {
-        let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        label.setFont(Some(&default_bold_font(12.0)));
-        label.setTextColor(Some(&ns_color(palette.fg, 1.0)));
-        label.setDrawsBackground(false);
-        label.setBezeled(false);
-        label.setEditable(false);
-        label.setSelectable(false);
-
-        let this = mtm.alloc::<Self>().set_ivars(CopyTipToastIvars {
-            palette: RefCell::new(palette),
-            icon_img: build_pixel_ns_image(PixelIcon::Copied, false),
-            label: label.clone(),
-            hide_timer: RefCell::new(None),
-            width_cell: Cell::new(148.0),
-        });
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(148.0, 30.0));
-        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
-        view.addSubview(&label);
-        view.setHidden(true);
-        view
-    }
-
-    pub fn show_tip(&self, text: &str, root_bounds: NSRect) {
-        self.cancel_timer();
-        let iv = self.ivars();
-        iv.label.setStringValue(&NSString::from_str(text));
-        iv.label.sizeToFit();
-        let label_w = iv.label.frame().size.width.ceil();
-        let max_w = (root_bounds.size.width - 36.0).clamp(280.0, 460.0);
-        let toast_w = (32.0 + label_w + 14.0).clamp(148.0, max_w);
-        iv.width_cell.set(toast_w);
-        iv.label.setFrame(NSRect::new(
-            NSPoint::new(32.0, 7.0),
-            NSSize::new(toast_w - 42.0, 17.0),
-        ));
-        self.reposition_in_root(root_bounds);
-        self.setHidden(false);
-        self.setNeedsDisplay(true);
-
-        let target: &AnyObject = self;
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                1.8,
-                target,
-                sel!(onToastTimerFired:),
-                None,
-                false,
-            )
-        };
-        *iv.hide_timer.borrow_mut() = Some(timer);
-    }
-
-    pub fn reposition_in_root(&self, root_bounds: NSRect) {
-        let toast_w = self.ivars().width_cell.get();
-        let toast_h = 30.0;
-        let x = (root_bounds.size.width - toast_w - 18.0).max(12.0);
-        let y = (root_bounds.size.height - toast_h - 12.0).max(TOP_BAR_HEIGHT + 8.0);
-        self.setFrame(NSRect::new(
-            NSPoint::new(x, y),
-            NSSize::new(toast_w, toast_h),
-        ));
-    }
-
-    pub fn apply_theme(&self, palette: ThemePalette) {
-        *self.ivars().palette.borrow_mut() = palette;
-        self.ivars()
-            .label
-            .setTextColor(Some(&ns_color(palette.fg, 1.0)));
-        self.setNeedsDisplay(true);
-    }
-
-    pub fn cancel_timer(&self) {
-        if let Some(t) = self.ivars().hide_timer.borrow_mut().take() {
-            t.invalidate();
-        }
-    }
-
-    pub fn visible_tip_text(&self) -> Option<String> {
-        if self.isHidden() {
-            None
-        } else {
-            Some(self.ivars().label.stringValue().to_string())
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SettingsPanelView (themed card surface for the Settings dialog)
-// ---------------------------------------------------------------------------
-
-struct SettingsPanelIvars {
-    palette: RefCell<ThemePalette>,
-}
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RopadSettingsPanelView"]
-    #[ivars = SettingsPanelIvars]
-    struct SettingsPanelView;
-
-    unsafe impl NSObjectProtocol for SettingsPanelView {}
-
-    impl SettingsPanelView {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(cancelOperation:))]
-        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
-            if let Some(win) = self.window() {
-                win.orderOut(None);
-            }
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let p = *self.ivars().palette.borrow();
-            let b = self.bounds();
-            ns_color(p.window_bg, 1.0).setFill();
-            NSBezierPath::fillRect(b);
-
-            let card_rect = NSRect::new(
-                NSPoint::new(12.0, 12.0),
-                NSSize::new((b.size.width - 24.0).max(40.0), (b.size.height - 24.0).max(40.0)),
-            );
-            let card_path =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(card_rect, 8.0, 8.0);
-            ns_color(p.card_bg, 1.0).setFill();
-            card_path.fill();
-
-            let stroke_rect = NSRect::new(
-                NSPoint::new(12.5, 12.5),
-                NSSize::new((b.size.width - 25.0).max(39.0), (b.size.height - 25.0).max(39.0)),
-            );
-            let stroke_path =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(stroke_rect, 8.0, 8.0);
-            stroke_path.setLineWidth(1.0);
-            ns_color(p.border, 1.0).setStroke();
-            stroke_path.stroke();
-        }
-    }
-);
-
-impl SettingsPanelView {
-    fn new(mtm: MainThreadMarker, frame: NSRect, palette: ThemePalette) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(SettingsPanelIvars {
-            palette: RefCell::new(palette),
-        });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
-
-    fn apply_theme(&self, palette: ThemePalette) {
-        *self.ivars().palette.borrow_mut() = palette;
-        self.setNeedsDisplay(true);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TopBarView (flipped chrome bar with 1px bottom border)
-// ---------------------------------------------------------------------------
-
-struct TopBarIvars {
-    palette: RefCell<ThemePalette>,
-}
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RopadTopBarView"]
-    #[ivars = TopBarIvars]
-    struct TopBarView;
-
-    unsafe impl NSObjectProtocol for TopBarView {}
-
-    impl TopBarView {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            let p = *self.ivars().palette.borrow();
-            let b = self.bounds();
-            ns_color(p.bar_bg, 1.0).setFill();
-            NSBezierPath::fillRect(b);
-
-            ns_color(p.border, 1.0).setFill();
-            NSBezierPath::fillRect(NSRect::new(
-                NSPoint::new(0.0, (b.size.height - 1.0).max(0.0)),
-                NSSize::new(b.size.width, 1.0),
-            ));
-        }
-    }
-);
-
-impl TopBarView {
-    fn new(mtm: MainThreadMarker, frame: NSRect, palette: ThemePalette) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(TopBarIvars {
-            palette: RefCell::new(palette),
-        });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
-
-    fn apply_theme(&self, palette: ThemePalette) {
-        *self.ivars().palette.borrow_mut() = palette;
-        self.setNeedsDisplay(true);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// FlippedRootView (main window contentView)
-// ---------------------------------------------------------------------------
-
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RopadRootView"]
-    struct FlippedRootView;
-
-    unsafe impl NSObjectProtocol for FlippedRootView {}
-
-    impl FlippedRootView {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-    }
-);
-
-impl FlippedRootView {
-    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(());
-        unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // SearchFieldDelegate
@@ -671,116 +103,114 @@ impl SearchFieldDelegate {
 }
 
 // ---------------------------------------------------------------------------
-// SettingsControls (owned by WindowDelegate)
+// Window Frame Persistence & Nearest-Screen Clamping
 // ---------------------------------------------------------------------------
 
-struct SettingsControls {
-    window: Retained<NSWindow>,
-    panel_view: Retained<SettingsPanelView>,
-    header_title: Retained<NSTextField>,
-    theme_label: Retained<NSTextField>,
-    theme_popup: Retained<NSPopUpButton>,
-    size_label: Retained<NSTextField>,
-    size_minus_btn: Retained<NSButton>,
-    size_value_label: Retained<NSTextField>,
-    size_plus_btn: Retained<NSButton>,
-    size_reset_btn: Retained<NSButton>,
-    font_label: Retained<NSTextField>,
-    font_popup: Retained<NSPopUpButton>,
+pub fn ns_rect_to_window_rect(rect: NSRect) -> WindowRect {
+    WindowRect::new(
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    )
 }
 
-impl SettingsControls {
-    fn apply_theme(&self, palette: &ThemePalette) {
-        apply_window_appearance(&self.window, palette);
-        self.panel_view.apply_theme(*palette);
-        self.header_title
-            .setTextColor(Some(&ns_color(palette.fg, 1.0)));
-        for muted in [&self.theme_label, &self.size_label, &self.font_label] {
-            muted.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
+pub fn window_rect_to_ns_rect(rect: WindowRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.x, rect.y),
+        NSSize::new(rect.width, rect.height),
+    )
+}
+
+pub fn collect_screen_visible_frames(mtm: MainThreadMarker) -> Vec<WindowRect> {
+    let screens = NSScreen::screens(mtm);
+    let count = screens.count();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let vf = screens.objectAtIndex(i).visibleFrame();
+        let rect = ns_rect_to_window_rect(vf);
+        if rect.is_valid() {
+            out.push(rect);
         }
-        self.size_value_label
-            .setTextColor(Some(&ns_color(palette.accent, 1.0)));
+    }
+    out
+}
+
+pub fn restore_or_center_window_frame(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    saved_frame: Option<WindowRect>,
+) {
+    let screens = collect_screen_visible_frames(mtm);
+    if let Some(saved_rect) = saved_frame {
+        let clamped =
+            clamp_window_frame_to_screens(saved_rect, &screens, MIN_WINDOW_W, MIN_WINDOW_H);
+        window.setFrame_display(window_rect_to_ns_rect(clamped), false);
+    } else {
+        window.center();
+        if !screens.is_empty() {
+            let centered = ns_rect_to_window_rect(window.frame());
+            let clamped =
+                clamp_window_frame_to_screens(centered, &screens, MIN_WINDOW_W, MIN_WINDOW_H);
+            if clamped != centered {
+                window.setFrame_display(window_rect_to_ns_rect(clamped), false);
+            }
+        }
+    }
+}
+
+pub struct WindowFrameTracker {
+    window: Retained<NSWindow>,
+    preferences: Rc<Preferences>,
+    last_normal_frame: Cell<WindowRect>,
+    last_persisted: RefCell<Option<String>>,
+}
+
+impl WindowFrameTracker {
+    pub fn new(
+        window: Retained<NSWindow>,
+        preferences: Rc<Preferences>,
+        initial_persisted: Option<String>,
+    ) -> Rc<Self> {
+        let initial_rect = ns_rect_to_window_rect(window.frame());
+        Rc::new(Self {
+            window,
+            preferences,
+            last_normal_frame: Cell::new(initial_rect),
+            last_persisted: RefCell::new(initial_persisted),
+        })
     }
 
-    fn sync_font_size(&self, size: f64) {
-        let clamped = clamp_font_size(size);
-        self.size_value_label
-            .setStringValue(&NSString::from_str(&format!("{} pt", clamped as u32)));
-        self.size_minus_btn.setEnabled(clamped > MIN_FONT_SIZE);
-        self.size_plus_btn.setEnabled(clamped < MAX_FONT_SIZE);
-        self.size_reset_btn
-            .setEnabled((clamped - DEFAULT_FONT_SIZE).abs() >= 0.5);
-    }
-
-    fn refresh_font_popup(&self, mtm: MainThreadMarker, current_family: &str) {
-        self.font_popup.removeAllItems();
-        let Some(menu) = self.font_popup.menu() else {
+    pub fn record_and_persist(&self) {
+        if !self.window.isMiniaturized() {
+            let current = ns_rect_to_window_rect(self.window.frame());
+            if current.is_valid() {
+                self.last_normal_frame.set(current);
+            }
+        }
+        let frame = self.last_normal_frame.get();
+        if !frame.is_valid() {
             return;
-        };
-
-        let default_item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &NSString::from_str(EMBEDDED_FONT_DISPLAY_LABEL),
-                None,
-                &NSString::from_str(""),
-            )
-        };
-        menu.addItem(&default_item);
-
-        let local_families = list_local_font_families(mtm);
-        if !local_families.is_empty() {
-            menu.addItem(&NSMenuItem::separatorItem(mtm));
-            for fam in &local_families {
-                let item = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        mtm.alloc(),
-                        &NSString::from_str(fam),
-                        None,
-                        &NSString::from_str(""),
-                    )
-                };
-                menu.addItem(&item);
-            }
         }
-
-        let wanted = parse_saved_font_family(Some(current_family));
-        let mut selected_index: isize = 0;
-        if !wanted.is_empty() {
-            let count = self.font_popup.numberOfItems();
-            for idx in 2..count {
-                if self
-                    .font_popup
-                    .itemTitleAtIndex(idx)
-                    .to_string()
-                    .eq_ignore_ascii_case(&wanted)
-                {
-                    selected_index = idx;
-                    break;
-                }
-            }
+        let formatted = frame.format_setting();
+        if self.last_persisted.borrow().as_deref() == Some(formatted.as_str()) {
+            return;
         }
-        self.font_popup.selectItemAtIndex(selected_index);
-        self.font_popup.synchronizeTitleAndSelectedItem();
+        self.preferences.save_window_frame(frame);
+        *self.last_persisted.borrow_mut() = Some(formatted);
     }
 }
 
 // ---------------------------------------------------------------------------
-// WindowDelegate (handles Cmd+S, Cmd+F, Cmd+,, Settings dialog & resize)
+// WindowDelegate (window notifications & responder-chain fallbacks)
 // ---------------------------------------------------------------------------
 
-struct WindowDelegateIvars {
+pub struct WindowDelegateIvars {
     feed: Rc<FeedController>,
+    frame_tracker: Rc<WindowFrameTracker>,
     window: Retained<NSWindow>,
-    root_view: Retained<FlippedRootView>,
-    top_bar: Retained<TopBarView>,
-    search_icon: Retained<PixelSpriteView>,
-    search_field: Retained<NSSearchField>,
-    count_label: Retained<NSTextField>,
-    settings_btn: Retained<SettingsEntryButton>,
-    copy_toast: Retained<CopyTipToastView>,
-    settings: SettingsControls,
-    system_is_dark: bool,
+    chrome: Rc<MainWindowChrome>,
+    settings_panel: Retained<SettingsPanel>,
 }
 
 define_class!(
@@ -788,21 +218,36 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "RopadWindowDelegate"]
     #[ivars = WindowDelegateIvars]
-    struct RopadWindowDelegate;
+    pub struct RopadWindowDelegate;
 
     unsafe impl NSObjectProtocol for RopadWindowDelegate {}
 
     unsafe impl NSWindowDelegate for RopadWindowDelegate {
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _notification: &NSNotification) {
+            self.ivars().frame_tracker.record_and_persist();
+        }
+
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
-            self.layout_subviews();
+            let iv = self.ivars();
+            iv.chrome.layout();
+            if !iv.window.inLiveResize() {
+                iv.frame_tracker.record_and_persist();
+            }
+        }
+
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn window_did_end_live_resize(&self, _notification: &NSNotification) {
+            self.ivars().frame_tracker.record_and_persist();
         }
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             let iv = self.ivars();
-            iv.copy_toast.cancel_timer();
-            iv.settings.window.close();
+            iv.frame_tracker.record_and_persist();
+            iv.chrome.cancel_timers();
+            iv.settings_panel.close();
             iv.feed.shutdown();
         }
     }
@@ -815,7 +260,7 @@ define_class!(
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation_fallback(&self, _sender: Option<&AnyObject>) {
-            self.ivars().feed.collapse_active_card(true);
+            self.ivars().feed.handle_escape();
         }
 
         #[unsafe(method(ropadSaveVersion:))]
@@ -826,173 +271,34 @@ define_class!(
         #[unsafe(method(ropadFocusSearch:))]
         fn ropad_focus_search(&self, _sender: Option<&AnyObject>) {
             let iv = self.ivars();
-            let _ = iv.window.makeFirstResponder(Some(&iv.search_field));
+            let _ = iv.window.makeFirstResponder(Some(iv.chrome.search_field()));
         }
 
         #[unsafe(method(ropadOpenSettings:))]
         fn ropad_open_settings(&self, _sender: Option<&AnyObject>) {
-            self.toggle_settings_window(false);
-        }
-
-        #[unsafe(method(onThemeSelected:))]
-        fn on_theme_selected(&self, _sender: Option<&AnyObject>) {
             let iv = self.ivars();
-            let Some(title) = iv.settings.theme_popup.titleOfSelectedItem() else {
-                return;
-            };
-            let name = title.to_string();
-            let palette = resolve_theme(Some(&name), iv.system_is_dark);
-            iv.feed.set_setting("theme", palette.name);
-            apply_window_appearance(&iv.window, &palette);
-            iv.top_bar.apply_theme(palette);
-            iv.settings_btn.apply_theme(palette);
-            iv.copy_toast.apply_theme(palette);
-            iv.settings.apply_theme(&palette);
-            iv.count_label
-                .setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
-            iv.feed.apply_theme(palette);
-        }
-
-        #[unsafe(method(onFontSmaller:))]
-        fn on_font_smaller(&self, _sender: Option<&AnyObject>) {
-            let iv = self.ivars();
-            let next = clamp_font_size(iv.feed.font_size() - FONT_SIZE_STEP);
-            iv.feed.apply_font_size(next);
-            iv.settings.sync_font_size(iv.feed.font_size());
-        }
-
-        #[unsafe(method(onFontLarger:))]
-        fn on_font_larger(&self, _sender: Option<&AnyObject>) {
-            let iv = self.ivars();
-            let next = clamp_font_size(iv.feed.font_size() + FONT_SIZE_STEP);
-            iv.feed.apply_font_size(next);
-            iv.settings.sync_font_size(iv.feed.font_size());
-        }
-
-        #[unsafe(method(onFontReset:))]
-        fn on_font_reset(&self, _sender: Option<&AnyObject>) {
-            let iv = self.ivars();
-            iv.feed.apply_font_size(DEFAULT_FONT_SIZE);
-            iv.settings.sync_font_size(iv.feed.font_size());
-        }
-
-        #[unsafe(method(onFontFamilySelected:))]
-        fn on_font_family_selected(&self, _sender: Option<&AnyObject>) {
-            let iv = self.ivars();
-            let idx = iv.settings.font_popup.indexOfSelectedItem();
-            if idx <= 0 {
-                iv.feed.apply_font_family("");
-            } else if let Some(title) = iv.settings.font_popup.titleOfSelectedItem() {
-                iv.feed.apply_font_family(&title.to_string());
-            }
+            iv.settings_panel.open(&iv.window);
         }
     }
 );
 
 impl RopadWindowDelegate {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         mtm: MainThreadMarker,
         feed: Rc<FeedController>,
+        frame_tracker: Rc<WindowFrameTracker>,
         window: Retained<NSWindow>,
-        root_view: Retained<FlippedRootView>,
-        top_bar: Retained<TopBarView>,
-        search_icon: Retained<PixelSpriteView>,
-        search_field: Retained<NSSearchField>,
-        count_label: Retained<NSTextField>,
-        settings_btn: Retained<SettingsEntryButton>,
-        copy_toast: Retained<CopyTipToastView>,
-        settings: SettingsControls,
-        system_is_dark: bool,
+        chrome: Rc<MainWindowChrome>,
+        settings_panel: Retained<SettingsPanel>,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(WindowDelegateIvars {
             feed,
+            frame_tracker,
             window,
-            root_view,
-            top_bar,
-            search_icon,
-            search_field,
-            count_label,
-            settings_btn,
-            copy_toast,
-            settings,
-            system_is_dark,
+            chrome,
+            settings_panel,
         });
         unsafe { msg_send![super(this), init] }
-    }
-
-    fn toggle_settings_window(&self, toggle_close_if_visible: bool) {
-        let iv = self.ivars();
-        if iv.settings.window.isVisible() {
-            if toggle_close_if_visible {
-                iv.settings.window.orderOut(None);
-            } else {
-                iv.settings.window.makeKeyAndOrderFront(None);
-            }
-            return;
-        }
-
-        iv.settings.sync_font_size(iv.feed.font_size());
-        if let Some(mtm) = MainThreadMarker::new() {
-            iv.settings.refresh_font_popup(mtm, &iv.feed.font_family());
-        }
-        let main_frame = iv.window.frame();
-        let set_frame = iv.settings.window.frame();
-        let target_x = (main_frame.origin.x + main_frame.size.width - set_frame.size.width - 14.0)
-            .max(24.0);
-        let target_y =
-            (main_frame.origin.y + main_frame.size.height - TOP_BAR_HEIGHT - set_frame.size.height - 34.0)
-                .max(40.0);
-        iv.settings
-            .window
-            .setFrameOrigin(NSPoint::new(target_x, target_y));
-        iv.settings.window.makeKeyAndOrderFront(None);
-    }
-
-    fn layout_subviews(&self) {
-        let iv = self.ivars();
-        let bounds = iv.root_view.bounds();
-        let w = bounds.size.width.max(MIN_WINDOW_W);
-        let h = bounds.size.height.max(120.0);
-
-        iv.top_bar.setFrame(NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(w, TOP_BAR_HEIGHT),
-        ));
-
-        let pad_x = 14.0;
-        let settings_btn_w = 70.0;
-        let count_w = 96.0;
-
-        let settings_x = w - pad_x - settings_btn_w;
-        let count_x = settings_x - 12.0 - count_w;
-
-        let search_icon_x = pad_x;
-        let search_field_x = search_icon_x + 24.0;
-        let search_field_w = (count_x - 12.0 - search_field_x).max(120.0);
-
-        iv.search_icon.setFrame(NSRect::new(
-            NSPoint::new(search_icon_x, 12.0),
-            NSSize::new(20.0, 20.0),
-        ));
-        iv.search_field.setFrame(NSRect::new(
-            NSPoint::new(search_field_x, 9.0),
-            NSSize::new(search_field_w, 26.0),
-        ));
-        iv.count_label.setFrame(NSRect::new(
-            NSPoint::new(count_x, 14.0),
-            NSSize::new(count_w, 17.0),
-        ));
-        iv.settings_btn.setFrame(NSRect::new(
-            NSPoint::new(settings_x, 8.0),
-            NSSize::new(settings_btn_w, 28.0),
-        ));
-
-        iv.feed.scroll_view().setFrame(NSRect::new(
-            NSPoint::new(0.0, TOP_BAR_HEIGHT),
-            NSSize::new(w, (h - TOP_BAR_HEIGHT).max(60.0)),
-        ));
-        iv.copy_toast.reposition_in_root(bounds);
     }
 }
 
@@ -1002,6 +308,7 @@ impl RopadWindowDelegate {
 
 struct AppDelegateIvars {
     feed: Rc<FeedController>,
+    frame_tracker: Rc<WindowFrameTracker>,
 }
 
 define_class!(
@@ -1016,7 +323,9 @@ define_class!(
     unsafe impl NSApplicationDelegate for RopadAppDelegate {
         #[unsafe(method(applicationWillTerminate:))]
         fn application_will_terminate(&self, _notification: &NSNotification) {
-            self.ivars().feed.shutdown();
+            let iv = self.ivars();
+            iv.frame_tracker.record_and_persist();
+            iv.feed.shutdown();
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -1030,8 +339,15 @@ define_class!(
 );
 
 impl RopadAppDelegate {
-    fn new(mtm: MainThreadMarker, feed: Rc<FeedController>) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars { feed });
+    fn new(
+        mtm: MainThreadMarker,
+        feed: Rc<FeedController>,
+        frame_tracker: Rc<WindowFrameTracker>,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
+            feed,
+            frame_tracker,
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -1068,7 +384,6 @@ fn add_menu_item(
 pub fn build_main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let main_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("MainMenu"));
 
-    // Application Menu
     let app_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Ropad"));
     add_menu_item(
@@ -1091,7 +406,6 @@ pub fn build_main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     app_item.setSubmenu(Some(&app_menu));
     main_menu.addItem(&app_item);
 
-    // Edit Menu (target = None -> AppKit First Responder chain)
     let edit_item = NSMenuItem::new(mtm);
     let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
     add_menu_item(
@@ -1178,198 +492,9 @@ fn detect_system_dark_mode(app: &NSApplication) -> bool {
         .unwrap_or(true)
 }
 
-fn apply_window_appearance(window: &NSWindow, palette: &ThemePalette) {
-    let appearance_name = if palette.is_dark {
-        unsafe { NSAppearanceNameDarkAqua }
-    } else {
-        unsafe { NSAppearanceNameAqua }
-    };
-    if let Some(app_appearance) = NSAppearance::appearanceNamed(appearance_name) {
-        window.setAppearance(Some(&app_appearance));
-    }
-    window.setBackgroundColor(Some(&ns_color(palette.window_bg, 1.0)));
-}
-
-fn make_static_label(
-    mtm: MainThreadMarker,
-    text: &str,
-    font_size: f64,
-    bold: bool,
-    frame: NSRect,
-) -> Retained<NSTextField> {
-    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    let font = if bold {
-        default_bold_font(font_size)
-    } else {
-        default_regular_font(font_size)
-    };
-    lbl.setFont(Some(&font));
-    lbl.setDrawsBackground(false);
-    lbl.setBezeled(false);
-    lbl.setEditable(false);
-    lbl.setSelectable(false);
-    lbl.setFrame(frame);
-    lbl
-}
-
-fn build_settings_controls(
-    mtm: MainThreadMarker,
-    palette: ThemePalette,
-    initial_font_size: f64,
-    initial_font_family: &str,
-) -> SettingsControls {
-    let rect = NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(SETTINGS_WINDOW_W, SETTINGS_WINDOW_H),
-    );
-    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
-    let settings_win = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            mtm.alloc(),
-            rect,
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    unsafe {
-        settings_win.setReleasedWhenClosed(false);
-    }
-    settings_win.setTitle(&NSString::from_str("Ropad 配置"));
-    apply_window_appearance(&settings_win, &palette);
-
-    let panel_view = SettingsPanelView::new(mtm, rect, palette);
-
-    let gear_sprite = PixelSpriteView::new(mtm, PixelIcon::Settings);
-    gear_sprite.setFrame(NSRect::new(
-        NSPoint::new(24.0, 22.0),
-        NSSize::new(20.0, 20.0),
-    ));
-    let header_title = make_static_label(
-        mtm,
-        "偏好配置",
-        13.5,
-        true,
-        NSRect::new(NSPoint::new(48.0, 23.0), NSSize::new(160.0, 19.0)),
-    );
-
-    let theme_label = make_static_label(
-        mtm,
-        "主题",
-        12.5,
-        false,
-        NSRect::new(NSPoint::new(26.0, 62.0), NSSize::new(72.0, 18.0)),
-    );
-    let theme_popup = NSPopUpButton::initWithFrame_pullsDown(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(108.0, 57.0), NSSize::new(234.0, 26.0)),
-        false,
-    );
-    for name in theme_names() {
-        theme_popup.addItemWithTitle(&NSString::from_str(name));
-    }
-    theme_popup.selectItemWithTitle(&NSString::from_str(palette.name));
-
-    let size_label = make_static_label(
-        mtm,
-        "字体大小",
-        12.5,
-        false,
-        NSRect::new(NSPoint::new(26.0, 104.0), NSSize::new(72.0, 18.0)),
-    );
-    let size_minus_btn = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &NSString::from_str("−"),
-            None,
-            Some(sel!(onFontSmaller:)),
-            mtm,
-        )
-    };
-    size_minus_btn.setFrame(NSRect::new(
-        NSPoint::new(108.0, 99.0),
-        NSSize::new(38.0, 26.0),
-    ));
-
-    let size_value_label = make_static_label(
-        mtm,
-        &format!("{} pt", clamp_font_size(initial_font_size) as u32),
-        13.0,
-        true,
-        NSRect::new(NSPoint::new(150.0, 104.0), NSSize::new(62.0, 18.0)),
-    );
-    size_value_label.setAlignment(NSTextAlignment::Center);
-
-    let size_plus_btn = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &NSString::from_str("+"),
-            None,
-            Some(sel!(onFontLarger:)),
-            mtm,
-        )
-    };
-    size_plus_btn.setFrame(NSRect::new(
-        NSPoint::new(216.0, 99.0),
-        NSSize::new(38.0, 26.0),
-    ));
-
-    let size_reset_btn = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &NSString::from_str("重置"),
-            None,
-            Some(sel!(onFontReset:)),
-            mtm,
-        )
-    };
-    size_reset_btn.setFrame(NSRect::new(
-        NSPoint::new(264.0, 99.0),
-        NSSize::new(78.0, 26.0),
-    ));
-
-    let font_label = make_static_label(
-        mtm,
-        "字体",
-        12.5,
-        false,
-        NSRect::new(NSPoint::new(26.0, 146.0), NSSize::new(72.0, 18.0)),
-    );
-    let font_popup = NSPopUpButton::initWithFrame_pullsDown(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(108.0, 141.0), NSSize::new(234.0, 26.0)),
-        false,
-    );
-
-    panel_view.addSubview(&gear_sprite);
-    panel_view.addSubview(&header_title);
-    panel_view.addSubview(&theme_label);
-    panel_view.addSubview(&theme_popup);
-    panel_view.addSubview(&size_label);
-    panel_view.addSubview(&size_minus_btn);
-    panel_view.addSubview(&size_value_label);
-    panel_view.addSubview(&size_plus_btn);
-    panel_view.addSubview(&size_reset_btn);
-    panel_view.addSubview(&font_label);
-    panel_view.addSubview(&font_popup);
-    settings_win.setContentView(Some(&panel_view));
-
-    let controls = SettingsControls {
-        window: settings_win,
-        panel_view,
-        header_title,
-        theme_label,
-        theme_popup,
-        size_label,
-        size_minus_btn,
-        size_value_label,
-        size_plus_btn,
-        size_reset_btn,
-        font_label,
-        font_popup,
-    };
-    controls.apply_theme(&palette);
-    controls.sync_font_size(initial_font_size);
-    controls.refresh_font_popup(mtm, initial_font_family);
-    controls
-}
+// ---------------------------------------------------------------------------
+// Application Entry Point
+// ---------------------------------------------------------------------------
 
 pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
     let mtm = MainThreadMarker::new().expect("Ropad GUI must start on the macOS main thread");
@@ -1382,9 +507,13 @@ pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
     }
 
     let system_is_dark = detect_system_dark_mode(&app);
-    let db = RopadDb::open(&db_path).expect("failed to open ~/.ropad/ropad.sqlite");
-    let saved_theme = db.get_setting("theme").ok().flatten();
-    let palette = resolve_theme(saved_theme.as_deref(), system_is_dark);
+    let db = Rc::new(RefCell::new(
+        RopadDb::open(&db_path).expect("failed to open ~/.ropad/ropad.sqlite"),
+    ));
+    let preferences = Rc::new(Preferences::new(Rc::clone(&db)));
+    let loaded_prefs = preferences.load(system_is_dark);
+    let palette = loaded_prefs.theme;
+    let saved_window_frame = loaded_prefs.window_frame;
     let backup_worker = BackupWorker::spawn(db_path, backup_path);
 
     let main_menu = build_main_menu(mtm);
@@ -1394,15 +523,11 @@ pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
         NSPoint::new(0.0, 0.0),
         NSSize::new(INITIAL_WINDOW_W, INITIAL_WINDOW_H),
     );
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
             content_rect,
-            style,
+            main_window_style_mask(),
             NSBackingStoreType::Buffered,
             false,
         )
@@ -1414,118 +539,141 @@ pub fn run_app(db_path: PathBuf, backup_path: PathBuf) -> ! {
     window.setMinSize(NSSize::new(MIN_WINDOW_W, MIN_WINDOW_H));
     apply_window_appearance(&window, &palette);
 
-    let root_view = FlippedRootView::new(mtm, content_rect);
-    let top_bar = TopBarView::new(
+    let chrome = Rc::new(MainWindowChrome::new(
         mtm,
-        NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(INITIAL_WINDOW_W, TOP_BAR_HEIGHT),
-        ),
+        window.clone(),
+        content_rect,
         palette,
-    );
+    ));
+    restore_or_center_window_frame(mtm, &window, saved_window_frame);
 
-    let search_icon = PixelSpriteView::new(mtm, PixelIcon::Search);
-    let search_field = NSSearchField::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(38.0, 9.0), NSSize::new(380.0, 26.0)),
-    );
-    search_field.setPlaceholderString(Some(&NSString::from_str("搜索全部卡片... (⌘F)")));
-    search_field.setSendsSearchStringImmediately(true);
-
-    let count_label = NSTextField::labelWithString(&NSString::from_str("共 0 张"), mtm);
-    count_label.setFont(Some(&default_regular_font(12.0)));
-    count_label.setTextColor(Some(&ns_color(palette.fg_muted, 1.0)));
-    count_label.setAlignment(NSTextAlignment::Right);
-    count_label.setDrawsBackground(false);
-    count_label.setBezeled(false);
-    count_label.setEditable(false);
-    count_label.setSelectable(false);
-
-    let settings_btn = SettingsEntryButton::new(mtm, palette);
-
-    top_bar.addSubview(&search_icon);
-    top_bar.addSubview(&search_field);
-    top_bar.addSubview(&count_label);
-    top_bar.addSubview(&settings_btn);
-
+    let init_size = window
+        .contentView()
+        .map(|cv| cv.bounds().size)
+        .unwrap_or(content_rect.size);
     let feed_frame = NSRect::new(
         NSPoint::new(0.0, TOP_BAR_HEIGHT),
-        NSSize::new(INITIAL_WINDOW_W, INITIAL_WINDOW_H - TOP_BAR_HEIGHT),
+        NSSize::new(
+            init_size.width.max(MIN_WINDOW_W),
+            (init_size.height.max(120.0) - TOP_BAR_HEIGHT).max(60.0),
+        ),
     );
-    let feed = FeedController::new(mtm, db, Some(backup_worker), palette, feed_frame);
-    let copy_toast = CopyTipToastView::new(mtm, palette);
+    let feed_core = Feed::new(Rc::clone(&db))
+        .expect("failed to initialize feed")
+        .with_backup(backup_worker);
+    let feed = FeedController::new(
+        mtm,
+        feed_core,
+        palette,
+        loaded_prefs.font_size,
+        &loaded_prefs.font_family,
+        feed_frame,
+    );
+    chrome.attach_feed_view(feed.scroll_view());
 
-    root_view.addSubview(&top_bar);
-    root_view.addSubview(feed.scroll_view());
-    root_view.addSubview(&copy_toast);
-    window.setContentView(Some(&root_view));
-
-    let count_label_cb = count_label.clone();
-    let search_field_cb = search_field.clone();
-    feed.set_chrome_callback(Box::new(move |count, clear_search| {
-        count_label_cb.setStringValue(&NSString::from_str(&format!("共 {count} 张")));
-        if clear_search {
-            search_field_cb.setStringValue(&NSString::from_str(""));
+    let chrome_cb = Rc::downgrade(&chrome);
+    feed.set_chrome_callback(Box::new(move |state| {
+        if let Some(chrome) = chrome_cb.upgrade() {
+            chrome.apply_chrome_state(state);
+        }
+    }));
+    let chrome_toast_cb = Rc::downgrade(&chrome);
+    feed.set_status_toast_callback(Box::new(move |text| {
+        if let Some(chrome) = chrome_toast_cb.upgrade() {
+            chrome.show_toast(&text);
         }
     }));
 
-    let toast_cb = copy_toast.clone();
-    let root_cb = root_view.clone();
-    feed.set_copy_tip_callback(Box::new(move |_char_count, tip_text| {
-        toast_cb.show_tip(&tip_text, root_cb.bounds());
+    let feed_for_settings = Rc::downgrade(&feed);
+    let chrome_for_settings = Rc::downgrade(&chrome);
+    let window_for_settings = Weak::from_retained(&window);
+    let settings_panel = SettingsPanel::new(
+        mtm,
+        Rc::clone(&preferences),
+        palette,
+        system_is_dark,
+        Rc::new(move |change| match change {
+            SettingsChange::Theme(next_palette) => {
+                if let Some(window) = window_for_settings.load() {
+                    apply_window_appearance(&window, &next_palette);
+                }
+                if let Some(chrome) = chrome_for_settings.upgrade() {
+                    chrome.apply_theme(next_palette);
+                }
+                if let Some(feed) = feed_for_settings.upgrade() {
+                    feed.apply_theme(next_palette);
+                }
+            }
+            SettingsChange::FontSize(size) => {
+                if let Some(feed) = feed_for_settings.upgrade() {
+                    feed.apply_font_size(size);
+                }
+            }
+            SettingsChange::FontFamily(family) => {
+                if let Some(feed) = feed_for_settings.upgrade() {
+                    feed.apply_font_family(&family);
+                }
+            }
+        }),
+    );
+
+    let settings_panel_for_btn = settings_panel.clone();
+    let window_for_btn = Weak::from_retained(&window);
+    chrome.set_on_settings_click(Rc::new(move || {
+        if let Some(window) = window_for_btn.load() {
+            settings_panel_for_btn.toggle(&window);
+        }
+    }));
+    let feed_for_new_card = Rc::downgrade(&feed);
+    chrome.set_on_new_card_click(Rc::new(move || {
+        if let Some(feed) = feed_for_new_card.upgrade() {
+            feed.create_blank_card_and_edit();
+        }
+    }));
+    let feed_for_recycle_bin = Rc::downgrade(&feed);
+    chrome.set_on_recycle_bin_click(Rc::new(move || {
+        if let Some(feed) = feed_for_recycle_bin.upgrade() {
+            let _ = feed.toggle_recycle_bin();
+        }
     }));
 
-    let settings_controls =
-        build_settings_controls(mtm, palette, feed.font_size(), &feed.font_family());
-
-    let search_delegate =
-        SearchFieldDelegate::new(mtm, Rc::clone(&feed), search_field.clone(), window.clone());
+    let search_delegate = SearchFieldDelegate::new(
+        mtm,
+        Rc::clone(&feed),
+        Retained::from(chrome.search_field()),
+        window.clone(),
+    );
     unsafe {
-        search_field.setDelegate(Some(ProtocolObject::from_ref(&*search_delegate)));
+        chrome
+            .search_field()
+            .setDelegate(Some(ProtocolObject::from_ref(&*search_delegate)));
+    }
+
+    let had_saved_frame = saved_window_frame.is_some();
+    let frame_tracker = WindowFrameTracker::new(
+        window.clone(),
+        Rc::clone(&preferences),
+        saved_window_frame.map(|r| r.format_setting()),
+    );
+    if had_saved_frame {
+        frame_tracker.record_and_persist();
     }
 
     let window_delegate = RopadWindowDelegate::new(
         mtm,
         Rc::clone(&feed),
+        Rc::clone(&frame_tracker),
         window.clone(),
-        root_view.clone(),
-        top_bar.clone(),
-        search_icon.clone(),
-        search_field.clone(),
-        count_label.clone(),
-        settings_btn.clone(),
-        copy_toast.clone(),
-        settings_controls,
-        system_is_dark,
+        Rc::clone(&chrome),
+        settings_panel,
     );
-    let win_del_obj: &AnyObject = &window_delegate;
-    unsafe {
-        let iv = window_delegate.ivars();
-        iv.settings.theme_popup.setTarget(Some(win_del_obj));
-        iv.settings
-            .theme_popup
-            .setAction(Some(sel!(onThemeSelected:)));
-        iv.settings.font_popup.setTarget(Some(win_del_obj));
-        iv.settings
-            .font_popup
-            .setAction(Some(sel!(onFontFamilySelected:)));
-        iv.settings.size_minus_btn.setTarget(Some(win_del_obj));
-        iv.settings.size_plus_btn.setTarget(Some(win_del_obj));
-        iv.settings.size_reset_btn.setTarget(Some(win_del_obj));
-    }
-    let win_del_for_btn = window_delegate.clone();
-    settings_btn.set_on_click(Rc::new(move || {
-        win_del_for_btn.toggle_settings_window(true);
-    }));
-
     window.setDelegate(Some(ProtocolObject::from_ref(&*window_delegate)));
-    window_delegate.layout_subviews();
+    chrome.layout();
 
-    let app_delegate = RopadAppDelegate::new(mtm, Rc::clone(&feed));
+    let app_delegate = RopadAppDelegate::new(mtm, Rc::clone(&feed), Rc::clone(&frame_tracker));
     app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
 
     feed.reload_from_db(true);
-    window.center();
     window.makeKeyAndOrderFront(None);
     let _ = window.makeFirstResponder(Some(feed.document_view()));
 

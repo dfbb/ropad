@@ -1,10 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 
 pub const PREVIEW_HEAD_CHARS: usize = 4096;
-pub const PINNED_COPY_COUNT_THRESHOLD: u64 = 2;
+pub const FREQUENT_COPY_THRESHOLD: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardMeta {
@@ -15,14 +15,46 @@ pub struct CardMeta {
     pub char_count: usize,
     pub newline_count: usize,
     pub copy_count: u64,
+    pub deleted_at_ms: Option<i64>,
 }
 
 pub fn card_sort_key(meta: &CardMeta) -> (u8, u64, i64, i64) {
-    if meta.copy_count > PINNED_COPY_COUNT_THRESHOLD {
+    if meta.copy_count > FREQUENT_COPY_THRESHOLD {
         (1, meta.copy_count, meta.created_at_ms, meta.id)
     } else {
         (0, 0, meta.created_at_ms, meta.id)
     }
+}
+
+fn visible_order_by_sql(alias: &str) -> String {
+    format!(
+        "CASE WHEN {alias}copy_count > {FREQUENT_COPY_THRESHOLD} THEN 1 ELSE 0 END ASC, \
+         CASE WHEN {alias}copy_count > {FREQUENT_COPY_THRESHOLD} THEN {alias}copy_count ELSE 0 END ASC, \
+         {alias}created_at_ms ASC, \
+         {alias}id ASC"
+    )
+}
+
+const CARD_META_COLUMNS: &str =
+    "id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, deleted_at_ms";
+
+pub(crate) const CARDS_COLUMNS: &str =
+    "id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, is_deleted, deleted_at_ms, preview_head, current_content, draft_content";
+
+pub(crate) const CARD_VERSIONS_COLUMNS: &str =
+    "id, card_id, version_num, content, created_at_ms";
+
+fn map_card_meta(row: &Row<'_>) -> rusqlite::Result<CardMeta> {
+    Ok(CardMeta {
+        id: row.get(0)?,
+        created_at_ms: row.get(1)?,
+        updated_at_ms: row.get(2)?,
+        current_version: row.get(3)?,
+        char_count: row.get::<_, i64>(4)? as usize,
+        newline_count: row.get::<_, i64>(5)? as usize,
+        copy_count: row.get::<_, i64>(6)? as u64,
+        deleted_at_ms: row.get(7)?,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,15 +78,16 @@ pub struct FinishEditOutcome {
 }
 
 pub struct RopadDb {
-    path: PathBuf,
     conn: Connection,
 }
 
-const SCHEMA_SQL: &str = "
+const OPEN_PRAGMAS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+";
 
+pub(crate) const SCHEMA_BASE_SQL: &str = "
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -86,7 +119,14 @@ CREATE TABLE IF NOT EXISTS card_versions (
     created_at_ms INTEGER NOT NULL,
     UNIQUE(card_id, version_num)
 );
+";
 
+pub(crate) const SCHEMA_COPY_INDEX_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_cards_visible_copy_order
+    ON cards(is_deleted, copy_count, created_at_ms ASC, id ASC);
+";
+
+pub(crate) const SCHEMA_FTS_SQL: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
     current_content,
     content='cards',
@@ -103,6 +143,133 @@ CREATE TRIGGER IF NOT EXISTS trg_cards_au AFTER UPDATE OF current_content ON car
     INSERT INTO cards_fts(rowid, current_content) VALUES (new.id, new.current_content);
 END;
 ";
+
+struct CardEditRow {
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    current_version: i64,
+    char_count: usize,
+    newline_count: usize,
+    copy_count: u64,
+    current_content: String,
+}
+
+fn load_card_edit_row(tx: &Transaction<'_>, card_id: i64) -> rusqlite::Result<CardEditRow> {
+    tx.query_row(
+        "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, current_content
+         FROM cards
+         WHERE id = ?1",
+        params![card_id],
+        |row| {
+            Ok(CardEditRow {
+                created_at_ms: row.get(0)?,
+                updated_at_ms: row.get(1)?,
+                current_version: row.get(2)?,
+                char_count: row.get::<_, i64>(3)? as usize,
+                newline_count: row.get::<_, i64>(4)? as usize,
+                copy_count: row.get::<_, i64>(5)? as u64,
+                current_content: row.get(6)?,
+            })
+        },
+    )
+}
+
+fn clear_draft_and_build_meta(
+    tx: &Transaction<'_>,
+    card_id: i64,
+    row: &CardEditRow,
+) -> rusqlite::Result<CardMeta> {
+    tx.execute(
+        "UPDATE cards SET draft_content = NULL WHERE id = ?1",
+        params![card_id],
+    )?;
+    Ok(CardMeta {
+        id: card_id,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+        current_version: row.current_version,
+        char_count: row.char_count,
+        newline_count: row.newline_count,
+        copy_count: row.copy_count,
+        deleted_at_ms: None,
+    })
+}
+
+fn commit_card_content(
+    tx: &Transaction<'_>,
+    card_id: i64,
+    current_version: i64,
+    current_content: &str,
+    new_content: &str,
+    now_ms: i64,
+) -> rusqlite::Result<(i64, usize, usize)> {
+    let (char_count, newline_count, preview_head) = compute_content_stats(new_content);
+    let next_version = if current_version == 1 && current_content.is_empty() {
+        tx.execute(
+            "UPDATE card_versions
+             SET content = ?1, created_at_ms = ?2
+             WHERE card_id = ?3 AND version_num = 1",
+            params![new_content, now_ms, card_id],
+        )?;
+        1
+    } else {
+        let v = current_version + 1;
+        tx.execute(
+            "INSERT INTO card_versions (card_id, version_num, content, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![card_id, v, new_content, now_ms],
+        )?;
+        v
+    };
+    tx.execute(
+        "UPDATE cards
+         SET updated_at_ms = ?1,
+             current_version = ?2,
+             char_count = ?3,
+             newline_count = ?4,
+             preview_head = ?5,
+             current_content = ?6,
+             draft_content = NULL
+         WHERE id = ?7",
+        params![
+            now_ms,
+            next_version,
+            char_count as i64,
+            newline_count as i64,
+            preview_head,
+            new_content,
+            card_id,
+        ],
+    )?;
+    Ok((next_version, char_count, newline_count))
+}
+
+fn commit_card_edit_row(
+    tx: &Transaction<'_>,
+    card_id: i64,
+    row: &CardEditRow,
+    new_content: &str,
+    now_ms: i64,
+) -> rusqlite::Result<CardMeta> {
+    let (next_version, char_count, newline_count) = commit_card_content(
+        tx,
+        card_id,
+        row.current_version,
+        &row.current_content,
+        new_content,
+        now_ms,
+    )?;
+    Ok(CardMeta {
+        id: card_id,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: now_ms,
+        current_version: next_version,
+        char_count,
+        newline_count,
+        copy_count: row.copy_count,
+        deleted_at_ms: None,
+    })
+}
 
 fn compute_content_stats(content: &str) -> (usize, usize, &str) {
     let mut char_count = 0usize;
@@ -133,8 +300,18 @@ impl RopadDb {
             return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e)));
         }
 
-        let mut conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let conn = Connection::open(path)?;
+        Self::open_connection(conn)
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::open_connection(conn)
+    }
+
+    fn open_connection(mut conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(OPEN_PRAGMAS_SQL)?;
+        conn.execute_batch(SCHEMA_BASE_SQL)?;
 
         // Migrate pre-existing cards tables that predate copy_count before indexing it.
         let has_copy_count = {
@@ -155,11 +332,8 @@ impl RopadDb {
                 [],
             )?;
         }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cards_visible_copy_order
-             ON cards(is_deleted, copy_count, created_at_ms ASC, id ASC)",
-            [],
-        )?;
+        conn.execute_batch(SCHEMA_COPY_INDEX_SQL)?;
+        conn.execute_batch(SCHEMA_FTS_SQL)?;
 
         // Recover any uncommitted crash drafts before exposing visible card metadata.
         {
@@ -179,33 +353,13 @@ impl RopadDb {
             let now_ms = current_unix_ms();
             for (card_id, current_version, current_content, draft_content) in pending {
                 if draft_content != current_content {
-                    let next_version = current_version + 1;
-                    let (char_count, newline_count, preview_head) =
-                        compute_content_stats(&draft_content);
-                    tx.execute(
-                        "INSERT INTO card_versions (card_id, version_num, content, created_at_ms)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![card_id, next_version, &draft_content, now_ms],
-                    )?;
-                    tx.execute(
-                        "UPDATE cards
-                         SET updated_at_ms = ?1,
-                             current_version = ?2,
-                             char_count = ?3,
-                             newline_count = ?4,
-                             preview_head = ?5,
-                             current_content = ?6,
-                             draft_content = NULL
-                         WHERE id = ?7",
-                        params![
-                            now_ms,
-                            next_version,
-                            char_count as i64,
-                            newline_count as i64,
-                            preview_head,
-                            &draft_content,
-                            card_id,
-                        ],
+                    commit_card_content(
+                        &tx,
+                        card_id,
+                        current_version,
+                        &current_content,
+                        &draft_content,
+                        now_ms,
                     )?;
                 } else {
                     tx.execute(
@@ -217,38 +371,31 @@ impl RopadDb {
             tx.commit()?;
         }
 
-        Ok(Self {
-            path: path.to_path_buf(),
-            conn,
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+        Ok(Self { conn })
     }
 
     pub fn load_visible_metas(&self) -> rusqlite::Result<Vec<CardMeta>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count
+        let order_by = visible_order_by_sql("");
+        let sql = format!(
+            "SELECT {CARD_META_COLUMNS}
              FROM cards
              WHERE is_deleted = 0
-             ORDER BY
-                 CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
-                 CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
-                 created_at_ms ASC,
-                 id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(CardMeta {
-                id: row.get(0)?,
-                created_at_ms: row.get(1)?,
-                updated_at_ms: row.get(2)?,
-                current_version: row.get(3)?,
-                char_count: row.get::<_, i64>(4)? as usize,
-                newline_count: row.get::<_, i64>(5)? as usize,
-                copy_count: row.get::<_, i64>(6)? as u64,
-            })
-        })?;
+             ORDER BY {order_by}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_card_meta)?;
+        rows.collect()
+    }
+
+    pub fn load_deleted_metas(&self) -> rusqlite::Result<Vec<CardMeta>> {
+        let sql = format!(
+            "SELECT {CARD_META_COLUMNS}
+             FROM cards
+             WHERE is_deleted = 1
+             ORDER BY COALESCE(deleted_at_ms, updated_at_ms) DESC, id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_card_meta)?;
         rows.collect()
     }
 
@@ -305,6 +452,7 @@ impl RopadDb {
                 char_count,
                 newline_count,
                 copy_count: 0,
+                deleted_at_ms: None,
             },
             total_inserted_cards,
             should_trigger_backup: total_inserted_cards > 0 && total_inserted_cards % 10 == 0,
@@ -341,92 +489,21 @@ impl RopadDb {
         now_ms: i64,
     ) -> rusqlite::Result<FinishEditOutcome> {
         let tx = self.conn.transaction()?;
-        let (
-            created_at_ms,
-            updated_at_ms,
-            current_version,
-            old_char_count,
-            old_newline_count,
-            copy_count,
-            current_content,
-        ): (i64, i64, i64, i64, i64, i64, String) = tx.query_row(
-            "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count, current_content
-             FROM cards
-             WHERE id = ?1",
-            params![card_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )?;
+        let row = load_card_edit_row(&tx, card_id)?;
 
-        if new_content != current_content {
-            let next_version = current_version + 1;
-            let (char_count, newline_count, preview_head) = compute_content_stats(new_content);
-            tx.execute(
-                "INSERT INTO card_versions (card_id, version_num, content, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![card_id, next_version, new_content, now_ms],
-            )?;
-            tx.execute(
-                "UPDATE cards
-                 SET updated_at_ms = ?1,
-                     current_version = ?2,
-                     char_count = ?3,
-                     newline_count = ?4,
-                     preview_head = ?5,
-                     current_content = ?6,
-                     draft_content = NULL
-                 WHERE id = ?7",
-                params![
-                    now_ms,
-                    next_version,
-                    char_count as i64,
-                    newline_count as i64,
-                    preview_head,
-                    new_content,
-                    card_id,
-                ],
-            )?;
-            tx.commit()?;
-            Ok(FinishEditOutcome {
-                version_created: true,
-                meta: CardMeta {
-                    id: card_id,
-                    created_at_ms,
-                    updated_at_ms: now_ms,
-                    current_version: next_version,
-                    char_count,
-                    newline_count,
-                    copy_count: copy_count as u64,
-                },
-            })
+        let (version_created, meta) = if new_content != row.current_content {
+            (
+                true,
+                commit_card_edit_row(&tx, card_id, &row, new_content, now_ms)?,
+            )
         } else {
-            tx.execute(
-                "UPDATE cards SET draft_content = NULL WHERE id = ?1",
-                params![card_id],
-            )?;
-            tx.commit()?;
-            Ok(FinishEditOutcome {
-                version_created: false,
-                meta: CardMeta {
-                    id: card_id,
-                    created_at_ms,
-                    updated_at_ms,
-                    current_version,
-                    char_count: old_char_count as usize,
-                    newline_count: old_newline_count as usize,
-                    copy_count: copy_count as u64,
-                },
-            })
-        }
+            (false, clear_draft_and_build_meta(&tx, card_id, &row)?)
+        };
+        tx.commit()?;
+        Ok(FinishEditOutcome {
+            version_created,
+            meta,
+        })
     }
 
     pub fn load_preview_heads(&self, ids: &[i64]) -> rusqlite::Result<Vec<(i64, String)>> {
@@ -485,85 +562,15 @@ impl RopadDb {
             params![card_id, target_version_num],
             |row| row.get(0),
         )?;
-        let (
-            created_at_ms,
-            updated_at_ms,
-            current_version,
-            old_char_count,
-            old_newline_count,
-            copy_count,
-        ): (i64, i64, i64, i64, i64, i64) = tx.query_row(
-            "SELECT created_at_ms, updated_at_ms, current_version, char_count, newline_count, copy_count
-             FROM cards
-             WHERE id = ?1",
-            params![card_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )?;
+        let row = load_card_edit_row(&tx, card_id)?;
 
-        if target_version_num == current_version {
-            tx.execute(
-                "UPDATE cards SET draft_content = NULL WHERE id = ?1",
-                params![card_id],
-            )?;
-            tx.commit()?;
-            return Ok(CardMeta {
-                id: card_id,
-                created_at_ms,
-                updated_at_ms,
-                current_version,
-                char_count: old_char_count as usize,
-                newline_count: old_newline_count as usize,
-                copy_count: copy_count as u64,
-            });
-        }
-
-        let next_version = current_version + 1;
-        let (char_count, newline_count, preview_head) = compute_content_stats(&target_content);
-        tx.execute(
-            "INSERT INTO card_versions (card_id, version_num, content, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![card_id, next_version, &target_content, now_ms],
-        )?;
-        tx.execute(
-            "UPDATE cards
-             SET updated_at_ms = ?1,
-                 current_version = ?2,
-                 char_count = ?3,
-                 newline_count = ?4,
-                 preview_head = ?5,
-                 current_content = ?6,
-                 draft_content = NULL
-             WHERE id = ?7",
-            params![
-                now_ms,
-                next_version,
-                char_count as i64,
-                newline_count as i64,
-                preview_head,
-                &target_content,
-                card_id,
-            ],
-        )?;
+        let meta = if target_version_num == row.current_version {
+            clear_draft_and_build_meta(&tx, card_id, &row)?
+        } else {
+            commit_card_edit_row(&tx, card_id, &row, &target_content, now_ms)?
+        };
         tx.commit()?;
-
-        Ok(CardMeta {
-            id: card_id,
-            created_at_ms,
-            updated_at_ms: now_ms,
-            current_version: next_version,
-            char_count,
-            newline_count,
-            copy_count: copy_count as u64,
-        })
+        Ok(meta)
     }
 
     pub fn soft_delete_card(&mut self, card_id: i64, now_ms: i64) -> rusqlite::Result<()> {
@@ -574,78 +581,98 @@ impl RopadDb {
         Ok(())
     }
 
+    pub fn restore_deleted_card(&mut self, card_id: i64) -> rusqlite::Result<Option<CardMeta>> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE cards SET is_deleted = 0, deleted_at_ms = NULL WHERE id = ?1 AND is_deleted = 1",
+            params![card_id],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let sql = format!("SELECT {CARD_META_COLUMNS} FROM cards WHERE id = ?1");
+        let meta = tx.query_row(&sql, params![card_id], map_card_meta)?;
+        tx.commit()?;
+        Ok(Some(meta))
+    }
+
     pub fn search_visible_ids(&self, query: &str) -> rusqlite::Result<Vec<i64>> {
+        self.search_ids_by_deleted(query, false)
+    }
+
+    pub fn search_deleted_ids(&self, query: &str) -> rusqlite::Result<Vec<i64>> {
+        self.search_ids_by_deleted(query, true)
+    }
+
+    fn search_ids_by_deleted(&self, query: &str, is_deleted: bool) -> rusqlite::Result<Vec<i64>> {
+        let deleted_flag = if is_deleted { 1 } else { 0 };
+        let order_plain = if is_deleted {
+            "COALESCE(deleted_at_ms, updated_at_ms) DESC, id DESC".to_string()
+        } else {
+            visible_order_by_sql("")
+        };
+        let order_joined = if is_deleted {
+            "COALESCE(c.deleted_at_ms, c.updated_at_ms) DESC, c.id DESC".to_string()
+        } else {
+            visible_order_by_sql("c.")
+        };
+
         let q = query.trim();
         if q.is_empty() {
-            let mut stmt = self.conn.prepare(
-                "SELECT id
-                 FROM cards
-                 WHERE is_deleted = 0
-                 ORDER BY
-                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
-                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
-                     created_at_ms ASC,
-                     id ASC",
-            )?;
-            let rows = stmt.query_map([], |row| row.get(0))?;
+            let sql = format!(
+                "SELECT id FROM cards WHERE is_deleted = ?1 ORDER BY {order_plain}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![deleted_flag], |row| row.get(0))?;
             return rows.collect();
         }
 
         if q.chars().count() >= 3 {
             let fts_query = format!("\"{}\"", q.replace('"', "\"\""));
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT c.id
                  FROM cards_fts f
                  JOIN cards c ON c.id = f.rowid
-                 WHERE cards_fts MATCH ?1 AND c.is_deleted = 0
-                 ORDER BY
-                     CASE WHEN c.copy_count > 2 THEN 1 ELSE 0 END ASC,
-                     CASE WHEN c.copy_count > 2 THEN c.copy_count ELSE 0 END ASC,
-                     c.created_at_ms ASC,
-                     c.id ASC",
-            )?;
-            let rows = stmt.query_map(params![fts_query], |row| row.get(0))?;
+                 WHERE cards_fts MATCH ?1 AND c.is_deleted = ?2
+                 ORDER BY {order_joined}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![fts_query, deleted_flag], |row| row.get(0))?;
             rows.collect()
         } else if q.is_ascii() {
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT id
                  FROM cards
-                 WHERE is_deleted = 0 AND INSTR(LOWER(current_content), LOWER(?1)) > 0
-                 ORDER BY
-                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
-                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
-                     created_at_ms ASC,
-                     id ASC",
-            )?;
-            let rows = stmt.query_map(params![q], |row| row.get(0))?;
+                 WHERE is_deleted = ?1 AND INSTR(LOWER(current_content), LOWER(?2)) > 0
+                 ORDER BY {order_plain}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![deleted_flag, q], |row| row.get(0))?;
             rows.collect()
         } else if q.chars().all(|c| c.to_lowercase().eq(c.to_uppercase())) {
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT id
                  FROM cards
-                 WHERE is_deleted = 0 AND INSTR(current_content, ?1) > 0
-                 ORDER BY
-                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
-                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
-                     created_at_ms ASC,
-                     id ASC",
-            )?;
-            let rows = stmt.query_map(params![q], |row| row.get(0))?;
+                 WHERE is_deleted = ?1 AND INSTR(current_content, ?2) > 0
+                 ORDER BY {order_plain}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![deleted_flag, q], |row| row.get(0))?;
             rows.collect()
         } else {
             let needle = q.to_lowercase();
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT id, current_content
                  FROM cards
-                 WHERE is_deleted = 0
-                 ORDER BY
-                     CASE WHEN copy_count > 2 THEN 1 ELSE 0 END ASC,
-                     CASE WHEN copy_count > 2 THEN copy_count ELSE 0 END ASC,
-                     created_at_ms ASC,
-                     id ASC",
-            )?;
+                 WHERE is_deleted = ?1
+                 ORDER BY {order_plain}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let mut matched = Vec::new();
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map(params![deleted_flag], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
             for row in rows {
                 let (id, content) = row?;
                 if content.to_lowercase().contains(&needle) {
@@ -673,6 +700,11 @@ impl RopadDb {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_raw_sql_for_test(&self, sql: &str) -> rusqlite::Result<()> {
+        self.conn.execute_batch(sql)
     }
 }
 
@@ -977,6 +1009,157 @@ mod tests {
         assert_eq!(db.search_visible_ids("al").unwrap(), expected_ids);
         assert_eq!(db.search_visible_ids("主题").unwrap(), expected_ids);
         assert_eq!(db.search_visible_ids("ä").unwrap(), expected_ids);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_blank_new_card_initial_fill_stays_v1_then_subsequent_edit_creates_v2() {
+        let dir = std::env::temp_dir().join(format!("ropad_db_blank_v1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("ropad.sqlite");
+        let mut db = RopadDb::open(&db_path).unwrap();
+
+        let blank = db.insert_card("", 1000).unwrap().meta;
+        assert_eq!(blank.current_version, 1);
+        assert_eq!(blank.char_count, 0);
+
+        // Initial fill of a newly created blank card settles as v1 (no phantom empty v1 history)
+        let first_fill = db.finish_edit(blank.id, "# 首条笔记\n初始内容", 2000).unwrap();
+        assert!(first_fill.version_created);
+        assert_eq!(first_fill.meta.current_version, 1);
+        let versions_v1 = db.list_versions(blank.id).unwrap();
+        assert_eq!(versions_v1.len(), 1);
+        assert_eq!(versions_v1[0].version_num, 1);
+        assert_eq!(versions_v1[0].content, "# 首条笔记\n初始内容");
+
+        // Subsequent edit creates v2 while preserving v1
+        let second_edit = db.finish_edit(blank.id, "# 首条笔记\n第二次修改", 3000).unwrap();
+        assert!(second_edit.version_created);
+        assert_eq!(second_edit.meta.current_version, 2);
+        let versions_v2 = db.list_versions(blank.id).unwrap();
+        assert_eq!(versions_v2.len(), 2);
+        assert_eq!(versions_v2[0].version_num, 2);
+        assert_eq!(versions_v2[1].version_num, 1);
+        assert_eq!(versions_v2[1].content, "# 首条笔记\n初始内容");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_deleted_search_and_restore_deleted_card() {
+        let dir = std::env::temp_dir().join(format!("ropad_db_recycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("ropad.sqlite");
+        let mut db = RopadDb::open(&db_path).unwrap();
+
+        let c1 = db.insert_card("第一条卡片 alpha", 1000).unwrap().meta;
+        let c2 = db.insert_card("第二条卡片 beta", 2000).unwrap().meta;
+        let c3 = db.insert_card("第三条卡片 alpha gamma", 3000).unwrap().meta;
+        db.finish_edit(c2.id, "第二条卡片 beta v2", 2500).unwrap();
+        for _ in 0..3 {
+            db.increment_copy_count(c2.id).unwrap();
+        }
+
+        // Soft-delete c1 first, then c2 later -> Recycle Bin lists newest deleted first [c2, c1]
+        db.soft_delete_card(c1.id, 4000).unwrap();
+        db.soft_delete_card(c2.id, 5000).unwrap();
+
+        let visible_before: Vec<CardMeta> = db.load_visible_metas().unwrap();
+        assert_eq!(visible_before.len(), 1);
+        assert_eq!(visible_before[0].id, c3.id);
+        assert_eq!(visible_before[0].deleted_at_ms, None);
+
+        let deleted = db.load_deleted_metas().unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(deleted[0].id, c2.id);
+        assert_eq!(deleted[0].deleted_at_ms, Some(5000));
+        assert_eq!(deleted[1].id, c1.id);
+        assert_eq!(deleted[1].deleted_at_ms, Some(4000));
+
+        // Searching deleted cards finds only soft-deleted matches in newest-deleted-first order
+        assert_eq!(db.search_deleted_ids("").unwrap(), vec![c2.id, c1.id]);
+        assert_eq!(db.search_deleted_ids("alpha").unwrap(), vec![c1.id]);
+        assert_eq!(db.search_deleted_ids("beta").unwrap(), vec![c2.id]);
+        assert_eq!(db.search_deleted_ids("第一").unwrap(), vec![c1.id]);
+        assert_eq!(db.search_visible_ids("alpha").unwrap(), vec![c3.id]);
+
+        // Restoring c2 returns it to visible list with intact version history and copy_count
+        let restored = db.restore_deleted_card(c2.id).unwrap().expect("c2 should restore");
+        assert_eq!(restored.id, c2.id);
+        assert_eq!(restored.current_version, 2);
+        assert_eq!(restored.copy_count, 3);
+        assert_eq!(restored.deleted_at_ms, None);
+        assert_eq!(db.list_versions(c2.id).unwrap().len(), 2);
+
+        // Restoring an already visible card is a safe no-op returning None
+        assert_eq!(db.restore_deleted_card(c2.id).unwrap(), None);
+
+        // c2 has copy_count=3 (>2), so it sorts below chronological c3 in visible feed
+        let visible_after: Vec<CardMeta> = db.load_visible_metas().unwrap();
+        assert_eq!(
+            visible_after.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![c3.id, c2.id]
+        );
+        assert!(visible_after.iter().all(|m| m.deleted_at_ms.is_none()));
+        let deleted_after: Vec<i64> = db.load_deleted_metas().unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(deleted_after, vec![c1.id]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_all_version_commit_paths_produce_identical_derived_columns() {
+        let dir = std::env::temp_dir().join(format!("ropad_db_commit_paths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("ropad.sqlite");
+
+        let payload = format!("首行\n{}\n末行🦀", "中".repeat(PREVIEW_HEAD_CHARS + 10));
+        let (draft_id, edit_id, restore_id) = {
+            let mut db = RopadDb::open(&db_path).unwrap();
+            let c_draft = db.insert_card("seed draft", 1000).unwrap().meta;
+            db.save_draft(c_draft.id, &payload).unwrap();
+
+            let c_edit = db.insert_card("seed edit", 2000).unwrap().meta;
+            db.finish_edit(c_edit.id, &payload, 2500).unwrap();
+
+            let c_restore = db.insert_card(&payload, 3000).unwrap().meta;
+            db.finish_edit(c_restore.id, "intermediate text", 3500).unwrap();
+            db.restore_version(c_restore.id, 1, 3600).unwrap();
+
+            (c_draft.id, c_edit.id, c_restore.id)
+        };
+
+        // Reopen triggers Draft recovery for c_draft
+        let db = RopadDb::open(&db_path).unwrap();
+        let metas = db.load_visible_metas().unwrap();
+        let meta_for = |id: i64| metas.iter().find(|m| m.id == id).unwrap().clone();
+        let m_draft = meta_for(draft_id);
+        let m_edit = meta_for(edit_id);
+        let m_restore = meta_for(restore_id);
+
+        assert_eq!(m_draft.current_version, 2);
+        assert_eq!(m_edit.current_version, 2);
+        assert_eq!(m_restore.current_version, 3);
+
+        for m in [&m_draft, &m_edit] {
+            assert_eq!(m.char_count, m_restore.char_count);
+            assert_eq!(m.newline_count, m_restore.newline_count);
+            assert_eq!(m.deleted_at_ms, None);
+        }
+        assert_eq!(m_edit.char_count, payload.chars().count());
+        assert_eq!(m_edit.newline_count, 2);
+
+        let heads = db.load_preview_heads(&[draft_id, edit_id, restore_id]).unwrap();
+        let head_for = |id: i64| heads.iter().find(|(cid, _)| *cid == id).unwrap().1.as_str();
+        assert_eq!(head_for(draft_id), head_for(edit_id));
+        assert_eq!(head_for(edit_id), head_for(restore_id));
+        assert_eq!(head_for(edit_id).chars().count(), PREVIEW_HEAD_CHARS);
+
+        for id in [draft_id, edit_id, restore_id] {
+            assert_eq!(db.load_full_content(id).unwrap(), payload);
+        }
+        assert_eq!(FREQUENT_COPY_THRESHOLD, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

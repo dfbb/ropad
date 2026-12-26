@@ -112,16 +112,6 @@ pub fn estimate_collapsed_height(
     chrome_height + (est_lines as f64) * line_height
 }
 
-pub fn needs_full_content_for_collapsed_preview(
-    char_count: usize,
-    preview_head: &str,
-    preview_overflowed_10_lines: bool,
-) -> bool {
-    char_count > crate::core::db::PREVIEW_HEAD_CHARS
-        && (!preview_overflowed_10_lines
-            || crate::core::markdown::has_unclosed_markdown_link_or_image(preview_head))
-}
-
 pub struct LruCache<T> {
     capacity: usize,
     entries: VecDeque<(i64, Arc<T>)>,
@@ -217,31 +207,10 @@ mod tests {
     }
 
     #[test]
-    fn test_fenwick_and_preview_fallback_rules() {
+    fn test_estimate_collapsed_height_narrow_vs_wide() {
         let narrow = estimate_collapsed_height(300, 0, 320.0, 9.0, 20.0, 56.0);
         let wide = estimate_collapsed_height(300, 0, 1200.0, 9.0, 20.0, 56.0);
         assert!(narrow > wide);
-
-        assert!(needs_full_content_for_collapsed_preview(
-            5000,
-            "short visible text",
-            false
-        ));
-        assert!(needs_full_content_for_collapsed_preview(
-            5000,
-            "prefix ![alt](https://unclosed...",
-            true
-        ));
-        assert!(!needs_full_content_for_collapsed_preview(
-            5000,
-            "normal text",
-            true
-        ));
-        assert!(!needs_full_content_for_collapsed_preview(
-            1200,
-            "short",
-            false
-        ));
     }
 
     #[test]

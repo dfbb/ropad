@@ -7,14 +7,17 @@ use objc2::runtime::AnyObject;
 #[allow(deprecated)]
 use objc2_app_kit::NSObliquenessAttributeName;
 use objc2_app_kit::{
-    NSBackgroundColorAttributeName, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace, NSFont,
-    NSFontAttributeName, NSFontDescriptor, NSFontDescriptorSymbolicTraits, NSFontManager,
-    NSFontTraitMask, NSForegroundColorAttributeName, NSImage, NSLineBreakMode,
-    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName,
-    NSUnderlineStyle, NSUnderlineStyleAttributeName,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSBackgroundColorAttributeName, NSBitmapImageRep, NSColor, NSCompositingOperation,
+    NSDeviceRGBColorSpace, NSFont, NSFontAttributeName, NSFontDescriptor,
+    NSFontDescriptorSymbolicTraits, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName,
+    NSGraphicsContext, NSImage, NSImageInterpolation, NSLineBreakMode, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName, NSTextField,
+    NSUnderlineStyle, NSUnderlineStyleAttributeName, NSWindow,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSMutableAttributedString, NSNumber, NSRange, NSSize, NSString,
+    MainThreadMarker, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect, NSSize,
+    NSString,
 };
 
 use crate::core::fonts::{
@@ -160,6 +163,40 @@ pub fn ns_color(rgb: Rgb, alpha: f64) -> Retained<NSColor> {
     )
 }
 
+pub fn apply_window_appearance(window: &NSWindow, palette: &ThemePalette) {
+    let appearance_name = if palette.is_dark {
+        unsafe { NSAppearanceNameDarkAqua }
+    } else {
+        unsafe { NSAppearanceNameAqua }
+    };
+    if let Some(app_appearance) = NSAppearance::appearanceNamed(appearance_name) {
+        window.setAppearance(Some(&app_appearance));
+    }
+    window.setBackgroundColor(Some(&ns_color(palette.window_bg, 1.0)));
+}
+
+pub fn draw_pixel_sprite(image: &NSImage, rect: NSRect) {
+    let src = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(ICON_SIZE as f64, ICON_SIZE as f64),
+    );
+    if let Some(ctx) = NSGraphicsContext::currentContext() {
+        let prev = ctx.imageInterpolation();
+        ctx.setImageInterpolation(NSImageInterpolation::None);
+        unsafe {
+            image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                rect,
+                src,
+                NSCompositingOperation::SourceOver,
+                1.0,
+                true,
+                None,
+            );
+        }
+        ctx.setImageInterpolation(prev);
+    }
+}
+
 pub fn format_local_timestamp_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000) as libc::time_t;
     let mut tm_uninit = std::mem::MaybeUninit::<libc::tm>::zeroed();
@@ -221,33 +258,42 @@ pub fn build_pixel_ns_image(icon: PixelIcon, hover: bool) -> Retained<NSImage> {
 }
 
 pub fn build_app_icon_ns_image() -> Retained<NSImage> {
-    const DOCK_SIZE: u32 = 256;
-    let rgba = rasterize_app_icon_rgba(DOCK_SIZE);
+    const DOCK_PIXELS: u32 = 512;
+    const DOCK_POINTS: f64 = 256.0;
+    let rgba = rasterize_app_icon_rgba(DOCK_PIXELS);
+    let mut premul = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = u16::from(px[3]);
+        premul.push(((u16::from(px[0]) * a + 127) / 255) as u8);
+        premul.push(((u16::from(px[1]) * a + 127) / 255) as u8);
+        premul.push(((u16::from(px[2]) * a + 127) / 255) as u8);
+        premul.push(px[3]);
+    }
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut(),
-            DOCK_SIZE as isize,
-            DOCK_SIZE as isize,
+            DOCK_PIXELS as isize,
+            DOCK_PIXELS as isize,
             8,
             4,
             true,
             false,
             NSDeviceRGBColorSpace,
-            (DOCK_SIZE * 4) as isize,
+            (DOCK_PIXELS * 4) as isize,
             32,
         )
     }
-    .expect("failed to allocate 256x256 app icon NSBitmapImageRep");
+    .expect("failed to allocate 512x512 app icon NSBitmapImageRep");
 
     let dst_ptr = rep.bitmapData();
     unsafe {
-        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst_ptr, rgba.len());
+        std::ptr::copy_nonoverlapping(premul.as_ptr(), dst_ptr, premul.len());
     }
 
     let img = NSImage::initWithSize(
         NSImage::alloc(),
-        NSSize::new(DOCK_SIZE as f64, DOCK_SIZE as f64),
+        NSSize::new(DOCK_POINTS, DOCK_POINTS),
     );
     img.addRepresentation(&rep);
     img
@@ -408,6 +454,22 @@ pub fn build_markdown_attributed_string(
     }
 
     attr
+}
+
+pub fn make_static_label(
+    mtm: MainThreadMarker,
+    text: &str,
+    font: &NSFont,
+    color: &NSColor,
+) -> Retained<NSTextField> {
+    let lbl = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    lbl.setFont(Some(font));
+    lbl.setTextColor(Some(color));
+    lbl.setDrawsBackground(false);
+    lbl.setBezeled(false);
+    lbl.setEditable(false);
+    lbl.setSelectable(false);
+    lbl
 }
 
 #[cfg(test)]
